@@ -1,10 +1,12 @@
 # In-game test plan
 
-One ordered pass Aidan can run in about 15 minutes once Skyrim is in the world. It checks every feature described in `README.md`, using only commands, log strings, and paths that are in this repo. Anything the repo does not specify is marked TODO. Do not add this as a failure.
+Measure memory first. Aidan reports Whiterun alone at about 28 GB, which makes the session unplayable. Fill the Memory table as soon as `python play.py` prints `READY`, before the feature walk.
+
+The feature walk is one ordered pass of about 15 minutes after that. It checks every feature described in `README.md`, using only commands, log strings, and paths that are in this repo. Anything the repo does not specify is marked TODO. Do not add that as a failure.
 
 This session stays in Whiterun. Solitude, Windhelm, Markarth, Riften, and dungeons use the same city and interior log lines, and this pass does not travel there (see the TODOs).
 
-Score each step with the Pass or Fail box. A known gap listed under "Known gaps" is a note, not a new failure.
+Score each step with the Pass or Fail box. A known gap listed under "Known gaps" is a note, not a new failure. A high memory number is a filled-in row, not a fail of the feature steps. The pass bars for the cell-streaming work are TODOs in the Memory section.
 
 ## Setup / prereqs
 
@@ -62,6 +64,65 @@ Stdout is printed, and the same text is written to `area2/exec_out.txt`. A dead 
 Screenshot for every in-game step: create an empty `area2/shot_request.txt`. The editor deletes it and writes `shot_ue.png` in the project root (1600x900). Then copy that png to a new name before the next shot, because the next request overwrites the same path. The editor log says `[SkyBridgeLive] screenshot requested` or `[SkyBridgeLive] screenshot failed:`.
 
 `python tools/read_bridge.py` prints until you stop it with Ctrl+C. One or two lines is enough.
+
+When `play.py` prints `READY`, stop and do the Memory section. Start the core checklist only after the table has four rows.
+
+## Memory
+
+Whiterun is the whole test. Aidan reports about 28 GB for the city alone. The editor log has already shown `UnrealEditor` private memory at 23.6-27.2 GB in the first minutes, and `HANDOFF_FOR_CHATGPT.md` says memory in use after 20 minutes must stay under 20 GB. This section records what this PC actually does. It does not set a pass mark on today's build.
+
+Do the readings in order. Stand still about 15 seconds at each place so `memory_governor.py` can write `area2/memory_status.json` (it rewrites that file on a 10 second check). Leave the remaster view up. Take the Windows readings from another window. Clicking the Unreal window pauses Skyrim.
+
+### What to read, and the command
+
+- Task Manager, Details tab. Find `UnrealEditor.exe` (one row) and `SkyrimSE.exe`. Read the Memory column (working set). Add the Commit size column and read that too. The project treats commit as the number that fills the machine: `tools/healthcheck.py` prints free commit, and `memory_governor.private_gb` is the editor's private commit.
+- GPU, whole adapter (Skyrim and Unreal share it). The same query `tools/healthcheck.py` runs:
+
+  `nvidia-smi --query-gpu=utilization.gpu,memory.used,memory.total --format=csv,noheader`
+
+- `python tools/healthcheck.py`. Keep the `MEMORY` line (free RAM and free commit) and the `PROC` lines for `UnrealEditor.exe` and `SkyrimSE.exe`. The `GPU` line is the nvidia-smi query above.
+- Editor log `unreal/SkyBridge/Saved/Logs/SkyBridge.log`: `[SkyBridgeLive] memory: governor on`, then `[SkyBridgeLive] memory: level <n> (commit free <gb> GB, RAM free <gb> GB): texture pool <mb> MB, mip bias <n>`. Imports stop with `[SkyBridgeLive] memory: imports paused at <gb> GB private memory` once private commit reaches 18 GB, and resume under 14 GB. `area2/memory_status.json` holds `level`, `commit_free_gb`, `ram_free_gb`, `pool_mb`, `imports_paused`. `nomemgov` in `area2/debug_flags.txt` skips the governor after it first starts.
+- Streaming pool from inside the editor, without the console: `python tools/ue_run.py area2/probe_tex.py`. It prints `r.Streaming.PoolSize`, `r.Streaming.LimitPoolSizeToVRAM`, `r.Streaming.MipBias`, and the other streaming cvars in that file.
+- Full memory report: `python tools/ue_run.py area2/memrep.py`. That runs `memreport -full` and prints `actors` plus `loaded meshes` to the console and to `area2/exec_out.txt`. The script does not save the report body. Run it at READY and again at the market. Skip it at the gate and outside the city so the four stops stay short.
+- On-screen stats: `stat memory`, `stat streaming`, and `memreport -full` typed into the Unreal console. TODO: this repo does not name the Unreal console key. `~` in `Photo_Shoot.bat` is the Skyrim console. The remaster view is click-through, so type these only after `python start_bridge.py --remaster-off`, then put the view back with `python start_bridge.py --remaster` before the feature walk. `stat memory` and `stat streaming` are overlays. `memreport -full` is the same command `area2/memrep.py` already sends.
+
+### Where `memreport -full` writes
+
+This repo does not name the folder and `DefaultEngine.ini` does not override it. Unreal's own command writes a text file under the project directory `unreal/SkyBridge/Saved/Profiling/MemReports/`. After the command, open the newest file there. `area2/memrep.py` only prints the actor and mesh counts. If that folder is missing, mark the file TODO and copy the editor log line from the same minute.
+
+### The four stops
+
+1. READY. As soon as `play.py` prints `READY`. You are wherever the newest save loaded. This is the baseline for Unreal process RAM and GPU VRAM.
+2. Whiterun gate. The main gate, looking up the street.
+3. Center. The market by the Gildergreen.
+4. After leaving the city. Walk out the main gate, past the stables, onto the road, until the walls are behind you. Stand still 15 seconds. Today's governor unloads unused `/Game/Area2` and `/Game/Tamriel` packages only after they have been idle (`IDLE_S` is 300 seconds at pressure level 0, down to 20 seconds at level 3). A reading taken at once can still be high. Record it anyway.
+
+At each stop: Task Manager, the nvidia-smi command, `python tools/healthcheck.py`. At READY and at the market, also `python tools/ue_run.py area2/memrep.py`. Copy `pool_mb` from `area2/memory_status.json` or from the `texture pool` log line.
+
+### Table
+
+Fill the cells in MB or GB as the tool printed them. Leave a cell blank if that tool failed, and write the error in Notes.
+
+| Stop | UnrealEditor Memory | UnrealEditor Commit size | SkyrimSE Memory | GPU used / total | Free commit (healthcheck) | Texture pool MB | Notes |
+|---|---|---|---|---|---|---|---|
+| READY | | | | | | | |
+| Whiterun gate | | | | | | | |
+| Center (market) | | | | | | | |
+| Outside the city | | | | | | | |
+
+- [ ] Table filled
+- [ ] Could not read a tool (say which)
+
+Screenshot: empty `area2/shot_request.txt` at the gate, the market, and outside the gate. Copy `shot_ue.png` to `shot_mem_gate.png`, `shot_mem_center.png`, and `shot_mem_out.png`.
+
+### Pass criteria for the cell-streaming work (TODO until that PR lands)
+
+A separate change is adding cell streaming and unload, instancing, texture budgets, and quality presets. This repo does not have those pass numbers yet. When that PR is linked, score these. Until then, leave them unchecked and do not fail this session on them.
+
+- [ ] TODO. After you leave Whiterun, Unreal's commit size and the `loaded meshes` line from `area2/memrep.py` drop compared with the market row, because cells behind you unload. The drop this PR requires is not stated in the repo yet.
+- [ ] TODO. A quality preset changes the usage. Presets that exist today: `python tools/perf_profile.py fast`, `faster`, `fastest`, and `everyday` (everyday calls `python tools/max_quality.py --off`). The editor prints `profile applied: <name>` through `tools/ue_run.py`. `area2/quality.txt` may hold `low`, `medium`, `high`, `ultra`, `cinematic`, or `auto`, and a successful apply logs `[SkyBridgeLive] quality <tier>`. `apply_quality` runs once, from `live_bridge` startup. `atmosphere.py` says `python start_bridge.py --quality <tier>` writes the file, and `start_bridge.py` has no `--quality` argument. TODO: how to apply `quality.txt` on a running editor without a restart. Re-read the table after `python tools/perf_profile.py fastest` and after `fast`. The pool, the Task Manager commit, or the nvidia-smi used number should change. The size of that change is not specified yet.
+
+`python tools/perf_profile.py fastest` is optional on this pass. It sets screen percentage 50 and shadow, GI, reflection, post process, effects, and foliage quality to 0. `t.MaxFPS 45` is in the shared base of `fast`, `faster`, and `fastest`. Run it only after the four rows are filled, then add a note on the table. `python tools/perf_profile.py everyday` puts the everyday settings back.
 
 ## Core checklist
 
@@ -304,4 +365,48 @@ Restore the clock when you are done if you do not want 22:00 saved. Write `hour 
 
 `### PR <number> <title> — do: <one in-game action>. pass: <what you should see>. proof: <log line or area2 command>.`
 
-Slots the other pulls will fill: replay harness plus CI; converter gaps plus a marker filter; doors plus NPC physics; code review plus README restructure; menu bypass; landscape textures.
+Each stub below is inferred from the code that is already in the repo. The PR link is not. Replace `PR link pending` with the number when that pull opens, and replace each TODO with the pass bar that pull names.
+
+### Replay harness + CI
+
+PR link pending.
+
+The repo has no replay harness and no GitHub workflow. TODO: the command to play a recording back, the CI job name, and what a green run prints. When the PR names them, run that command with Skyrim closed and confirm the job on the PR is green.
+
+### Converter gaps / marker filter
+
+PR link pending.
+
+Do this at Warmaiden's during step 3. The plugin's `IsHelperMarker` keeps a model whose path contains `marker` only when it also contains forge, tanningrack, smelter, grindstone, workbench, anvil, enchant, alchemy, cookingpot, or sharpening. Pass on today's build: the forge, the smelter, and the tanning rack are meshes, and an idle or sit marker is not a mesh in the street. `python tools/stream_coverage.py` lists models the stream has that Unreal does not. Known converter misses, already not new failures: `genericbannerred01`, `hangingrabbit01`, `spelltomerestorationlowpoly`, `basicbook05`. TODO: the extra models that pull will start converting, and the exact `area2/failed.txt` lines that must disappear.
+
+### Doors + NPC physics
+
+PR link pending.
+
+Door: step 10, the Bannered Mare door. Today the door mesh stays shut, because the open motion is inside the nif and is not streamed. Pass for that pull: the Unreal door swings with the door in Skyrim. TODO: the log line or bone name that pull will add.
+
+NPC physics: the market, close on a walking person. `plugin/src/main.cpp` skips a bone when its name starts with `CME `, `MOV `, `HDT `, or `Weapon` (also `Default `, `Ankle `, `Reverse `, `Extra`, `Back `, `Quiver`, `Shield`). `npc_live.py` imports the FBX with `create_physics_asset` false. Hair and cloth do not simulate. TODO: what that pull turns on (cloth, hair, a collision channel) and which `area2` probe prints it. Until then, record whether a cloak or hair moves on its own in `shot_04_npc.png`.
+
+### Code review + README restructure
+
+PR link pending.
+
+No in-game picture to score. After that pull, read the README against this file. The launch that works is `python play.py` (editor, 1600x900, then `--remaster`). The README still also documents `UnrealEditor.exe ... -game -windowed -ResX=1280 -ResY=720`. TODO: which of those the restructure keeps as the one people should run. Pass is that a person can start the bridge from the README without this test plan.
+
+### Memory / cell streaming
+
+PR link pending.
+
+Use the Memory section. The four rows are the data. TODO pass bars, not scored on this session: Unreal commit and `loaded meshes` drop after you leave the city, and a quality preset changes the pool or the process size. Presets already in the repo are `python tools/perf_profile.py fast|faster|fastest|everyday` and the words in `area2/quality.txt`. Instancing already exists for distant models (`[SkyBridgeLive] distant: <model> x<n>`) and for cell water. TODO: which meshes that pull moves onto instances, and the actor-count drop to look for in `area2/memrep.py`.
+
+### Menu bypass
+
+PR link pending.
+
+`python play.py` already loads the newest save when `SkyrimUnrealBridge.autoload` exists, so this session never clicks the main menu. Pass on today's build: `python area2/probe_state.py` prints `inWorld True` and `mainmenu False` without a menu click. TODO: what the new bypass changes (a path that works with the autoload file removed, a different menu, a key). If that pull deletes the need for the autoload file, repeat one launch with the file renamed aside and put it back after the check.
+
+### Landscape textures
+
+PR link pending.
+
+The main street, looking down at the road, during step 2. `land_terrain_live.py` builds `/Game/LandTerrain/M_LandTerrain` and logs `[LandTerrain] spawned <n> tiles` and `[LandTerrain] built M_LandTerrain`. It runs only when `area2/addons.txt` contains its module name (`live_bridge` logs `[SkyBridgeLive] addon on: <name>`). That addons file is not in this checkout. The agent log says the blended tiles worked for 8 tiles around Whiterun after a grey checkerboard and a pale-sand look. Pass when that pull is in: the street shows blended road and dirt, not a grey checker and not a flat pale sand, and the `[LandTerrain]` line is in the editor log. TODO: the addon module name to put in `addons.txt`, and how many tiles count as enough.
