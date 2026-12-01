@@ -11,6 +11,8 @@ import unreal
 ROOT = r"C:\Users\Aidan\SkyrimUnrealBridge"
 sys.path.insert(0, os.path.join(ROOT, "unreal", "SkyBridge"))      # so `import ue_assets` works inside the editor
 import atmosphere
+import bridge_layout as BL
+import door_motion
 AREA = os.path.join(ROOT, "area2")
 U = 1.4287                                   # Skyrim units -> cm
 MAX_SPAWN_PER_TICK = 30
@@ -25,7 +27,8 @@ HDR_FMT = "<8I"; HDR = struct.calcsize(HDR_FMT)
 REF_FMT = "<II3f9ffI"; REF = struct.calcsize(REF_FMT)
 LIGHT_FMT = "<9f"; LIGHT = struct.calcsize(LIGHT_FMT)
 MODELS_OFF = HDR; REFS_OFF = MODELS_OFF + MAX_MODELS * MODEL_LEN; LIGHTS_OFF = REFS_OFF + MAX_REFS * REF
-WORLD_SIZE = LIGHTS_OFF + MAX_LIGHTS * LIGHT
+WORLD_SIZE = LIGHTS_OFF + MAX_LIGHTS * LIGHT          # version 1 prefix; door hinges are the version 2 tail past this
+assert WORLD_SIZE == BL.WORLD_V1_SIZE
 
 k32 = ctypes.windll.kernel32
 k32.OpenFileMappingW.restype = ctypes.c_void_p
@@ -558,10 +561,12 @@ class Live:
             b = data[MODELS_OFF + i * MODEL_LEN: MODELS_OFF + (i + 1) * MODEL_LEN]
             models.append(b.split(b"\0")[0].decode("latin1"))
         seen, occupied = set(), set()
+        ids = []
         queued = {q[0] for q in self.spawn_queue}                      # never queue the same reference twice
         for i in range(nref):
             r = struct.unpack_from(REF_FMT, data, REFS_OFF + i * REF)
             rid, mi, pos, rot, scale = r[0], r[1], r[2:5], r[5:14], r[14]
+            ids.append(rid)
             occupied.add((round(pos[0] / 16), round(pos[1] / 16), round(pos[2] / 16)))
             if rid in getattr(self, "distant_built", ()):                 # already drawn by the distant layer (same form id);
                 continue                                                  # not "seen", so an earlier copy gets removed below
@@ -580,6 +585,7 @@ class Live:
                     cur["actor"].set_actor_location_and_rotation(sky_to_ue_pos(pos), ue_rotation(rot), False, False)
                     cur["pos"], cur["rot"] = pos, rot
         self.seen_ids = seen
+        self._ref_index = ids                                          # parallel to the door-hinge tail (same scan order)
         for rid in list(self.actors):                                   # objects that left the loaded area / were disabled
             if rid not in seen:
                 self.actors.pop(rid)["actor"].destroy_actor()
@@ -598,6 +604,107 @@ class Live:
             self.preview.pop(rid).destroy_actor()
         self.spawn_queue = [q for q in self.spawn_queue if q[0] in seen]
         self.apply_lights(data, nlight)
+
+    def apply_doors(self):
+        """Rotate or slide streamed door/gate meshes to the nif hinge. Off until the plugin flag is present
+        (the tail then has nAnims > 0). `nodoors` in area2/debug_flags.txt forces it off."""
+        if "nodoors" in getattr(self, "_flags", ()):
+            self._clear_doors()
+            return
+        if self.world is None:
+            self.world = open_map("Local\\SkyrimUnrealBridge_world_v1")
+            if self.world is None:
+                return
+        try:
+            hdr = struct.unpack(HDR_FMT, ctypes.string_at(self.world, HDR))
+            if hdr[0] != 0x444C5257 or hdr[1] < BL.WORLD_VERSION:
+                return
+            addr = self.world + BL.WORLD_ANIM_OFF
+            magic, ver, seq, n = BL.WANIM_HDR.unpack(ctypes.string_at(addr, BL.WANIM_HDR.size))
+            if magic != BL.ANIM_MAGIC or ver < 1 or seq & 1:
+                return
+            n = min(n, BL.MAX_REFS)
+            if n == 0:
+                self._clear_doors()
+                self._door_seq = seq
+                return
+            if seq != getattr(self, "_door_seq", None):
+                raw = ctypes.string_at(addr, BL.WANIM_HDR.size + n * BL.WANIM.size)
+                _m, _v, seq2, n2 = BL.WANIM_HDR.unpack_from(raw, 0)
+                if seq2 != seq or seq2 & 1:
+                    return
+                self._door_seq = seq2
+                self._ingest_doors(raw, min(n2, n))
+            self._pose_doors(time.time())
+        except Exception as e:
+            if str(e) != getattr(self, "_door_err", None):
+                self._door_err = str(e)
+                log("doors: %s" % e)
+
+    def _ingest_doors(self, raw, n):
+        ids = getattr(self, "_ref_index", [])
+        tracks = getattr(self, "_doors", None)
+        if tracks is None:
+            self._doors = tracks = {}
+        now = time.time()
+        seen = set()
+        for i in range(min(n, len(ids))):
+            state, flags, hx, hy, hz, *rot = BL.WANIM.unpack_from(raw, BL.WANIM_HDR.size + i * BL.WANIM.size)
+            if (flags & (BL.DOOR_OPENABLE | BL.DOOR_HINGE)) != (BL.DOOR_OPENABLE | BL.DOOR_HINGE):
+                continue
+            rid = ids[i]
+            cur = self.actors.get(rid)
+            if cur is None:
+                continue
+            tr = tracks.get(rid)
+            if tr is None:
+                tr = tracks[rid] = door_motion.DoorTrack()
+            tr.push(now, state, list(rot), (hx, hy, hz), cur["rot"], cur["pos"])
+            seen.add(rid)
+        for rid in [r for r in tracks if r not in seen]:
+            self._reset_door(rid)
+            tracks.pop(rid, None)
+
+    def _pose_doors(self, now):
+        for rid, tr in list(getattr(self, "_doors", {}).items()):
+            cur = self.actors.get(rid)
+            if cur is None:
+                continue
+            delta = tr.component(now)
+            if delta is None:
+                continue
+            trans, quat = delta
+            ident = door_motion.nearly_identity(trans, quat)
+            if ident and not cur.get("door_moved"):
+                continue
+            self._set_door_delta(cur, (0.0, 0.0, 0.0) if ident else trans, (0.0, 0.0, 0.0, 1.0) if ident else quat)
+            cur["door_moved"] = not ident
+
+    def _set_door_delta(self, cur, trans, quat):
+        comp = cur["actor"].static_mesh_component
+        if not cur.get("movable"):
+            comp.set_mobility(unreal.ComponentMobility.MOVABLE)
+            cur["movable"] = True
+        tf = unreal.Transform()
+        tf.translation = unreal.Vector(trans[0], trans[1], trans[2])
+        tf.rotation = unreal.Quat(quat[0], quat[1], quat[2], quat[3])
+        tf.scale3d = unreal.Vector(1.0, 1.0, 1.0)
+        comp.set_relative_transform(tf, False, False)
+
+    def _reset_door(self, rid):
+        cur = self.actors.get(rid)
+        if not cur or not cur.get("door_moved"):
+            return
+        try:
+            self._set_door_delta(cur, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 1.0))
+        except Exception:
+            pass
+        cur["door_moved"] = False
+
+    def _clear_doors(self):
+        for rid in list(getattr(self, "_doors", {})):
+            self._reset_door(rid)
+        self._doors = {}
 
     def apply_lights(self, data, n):
         while len(self.light_actors) > n:
@@ -1117,6 +1224,7 @@ class Live:
                     self.last_tick = w[1][3]
                     self.apply_world(*w)
             self.spawn_some()
+            self.apply_doors()                                         # hinge tail, ~15 Hz; no-op until the doors flag file exists
             if "notamriel" not in flags:                                  # all of Tamriel (tamriel_live.py)
                 try:
                     import tamriel_live

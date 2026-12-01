@@ -453,9 +453,10 @@ namespace
 		}
 	}
 
-	void ScanWorld();   // defined below (live world stream)
-	void ScanActors();  // defined below (actor pose stream)
-	void ScanGear();    // defined below (worn armor, ~1 Hz)
+	void ScanWorld();        // defined below (live world stream)
+	void ScanActors();       // defined below (actor pose stream)
+	void ScanGear();         // defined below (worn armor, ~1 Hz)
+	void ScanDoorMotion();   // defined below (door hinges, ~15 Hz, flag file)
 
 	void PumpThread()
 	{
@@ -467,6 +468,9 @@ namespace
 			tasks->AddTask([] { Sample(); });
 			if (tick % 4 == 0) {  // ~30 Hz: actor skeleton poses
 				tasks->AddTask([] { ScanActors(); });
+			}
+			if (tick % 8 == 4) {  // ~15 Hz, offset from the 1 Hz world scan: door/gate hinge transforms
+				tasks->AddTask([] { ScanDoorMotion(); });
 			}
 			if (tick % 125 == 60) {  // ~1 Hz: worn armor per actor
 				tasks->AddTask([] { ScanGear(); ApplySkyCommands(); });
@@ -583,6 +587,221 @@ namespace
 
 	std::atomic<bool> g_worldBroken{ false };
 
+	// Opt-in extras. Both stay off until Aidan creates the flag file (same idea as .autodump). The tails are still
+	// allocated so a reader can see version 2 with nAnims / nBones = 0 and leave the scene exactly as before.
+	struct FeatureFlags
+	{
+		bool doors = false, phys = false, doorsLogged = false, physLogged = false;
+		std::chrono::steady_clock::time_point at{};
+	};
+	FeatureFlags g_feat;
+	std::atomic<bool> g_doorsBroken{ false };
+	int g_doorErrors = 0;
+
+	void RefreshFeatures()
+	{
+		const auto now = std::chrono::steady_clock::now();
+		if (g_feat.at.time_since_epoch().count() != 0 && now - g_feat.at < std::chrono::seconds(1)) {
+			return;
+		}
+		g_feat.at = now;
+		std::error_code ec;
+		namespace fs = std::filesystem;
+		g_feat.doors = fs::exists("Data/SKSE/Plugins/SkyrimUnrealBridge.doors", ec) && !g_doorsBroken.load();
+		g_feat.phys = fs::exists("Data/SKSE/Plugins/SkyrimUnrealBridge.physicsbones", ec);
+		if (g_feat.doors && !g_feat.doorsLogged) {
+			g_feat.doorsLogged = true;
+			SKSE::log::info("SkyrimUnrealBridge: door hinge streaming on");
+		}
+		if (!g_feat.doors) {
+			g_feat.doorsLogged = false;
+		}
+		if (g_feat.phys && !g_feat.physLogged) {
+			g_feat.physLogged = true;
+			SKSE::log::info("SkyrimUnrealBridge: cloth/hair bone streaming on");
+		}
+		if (!g_feat.phys) {
+			g_feat.physLogged = false;
+		}
+	}
+
+	bool AsciiEq(char a, char b)
+	{
+		if (a >= 'A' && a <= 'Z') a = static_cast<char>(a - 'A' + 'a');
+		if (b >= 'A' && b <= 'Z') b = static_cast<char>(b - 'A' + 'a');
+		return a == b;
+	}
+
+	bool StartsWithI(const char* s, const char* pre)
+	{
+		if (!s) return false;
+		for (; *pre; ++s, ++pre) {
+			if (!*s || !AsciiEq(*s, *pre)) return false;
+		}
+		return true;
+	}
+
+	bool ContainsI(const char* s, const char* key)
+	{
+		if (!s || !key || !*key) return false;
+		for (const char* p = s; *p; ++p) {
+			if (StartsWithI(p, key)) return true;
+		}
+		return false;
+	}
+
+	// CME / MOV / Weapon stay helpers. HDT-SMP cloth and hair, and bones named like them, are the ones Unreal never saw.
+	bool IsHelperBone(const char* nm)
+	{
+		return StartsWithI(nm, "cme ") || StartsWithI(nm, "cme_") || StartsWithI(nm, "mov ") || StartsWithI(nm, "mov_") ||
+		       StartsWithI(nm, "weapon") || StartsWithI(nm, "quiver") || StartsWithI(nm, "shield") || StartsWithI(nm, "default ");
+	}
+
+	bool IsClothHairBone(const char* nm)
+	{
+		if (!nm || !*nm || IsHelperBone(nm)) return false;
+		if (StartsWithI(nm, "hdt") || StartsWithI(nm, "smp")) return true;
+		return ContainsI(nm, "hair") || ContainsI(nm, "skirt") || ContainsI(nm, "cape") || ContainsI(nm, "cloak") ||
+		       ContainsI(nm, "braid") || ContainsI(nm, "ponytail") || ContainsI(nm, "tail");
+	}
+
+	bool ModelLooksLikeDoor(const std::string& m)
+	{
+		return m.find("door") != std::string::npos || m.find("portcull") != std::string::npos ||
+		       m.find("drawbridge") != std::string::npos || m.find("trapdoor") != std::string::npos ||
+		       m.find("gate") != std::string::npos;
+	}
+
+	bool WantDoorAnim(RE::FormType ft, const std::string& model)
+	{
+		if (ft == RE::FormType::Door) return true;
+		if (ft != RE::FormType::Activator && ft != RE::FormType::MovableStatic) return false;
+		return ModelLooksLikeDoor(model);
+	}
+
+	float RotDev(const RE::NiMatrix3& m)
+	{
+		static const float id[3][3] = { { 1, 0, 0 }, { 0, 1, 0 }, { 0, 0, 1 } };
+		float d = 0;
+		for (int r = 0; r < 3; ++r) {
+			for (int c = 0; c < 3; ++c) d += std::fabs(m.entry[r][c] - id[r][c]);
+		}
+		return d;
+	}
+
+	bool NameHint(const char* nm)
+	{
+		return ContainsI(nm, "door") || ContainsI(nm, "gate") || ContainsI(nm, "portcull") || ContainsI(nm, "drawbridge") ||
+		       ContainsI(nm, "hatch") || ContainsI(nm, "trapdoor");
+	}
+
+	struct DoorResult
+	{
+		std::uint32_t state, flags;
+		float hinge[3], rot[9], score;
+		char node[40];
+	};
+
+	struct DoorPick
+	{
+		RE::NiAVObject* best;
+		float score;
+		const char* prefer;
+		bool found;
+	};
+
+	void DoorWalk(RE::NiAVObject* o, DoorPick* pick, int depth)
+	{
+		if (!o || depth > 6 || pick->found) return;
+		auto* n = o->AsNode();
+		if (!n) return;
+		const char* nm = n->name.c_str();
+		if (depth > 0 && nm && *nm) {
+			if (pick->prefer && pick->prefer[0] && std::strcmp(nm, pick->prefer) == 0) {
+				pick->best = n;
+				pick->found = true;
+				pick->score = 100.0f;
+				return;
+			}
+			float score = RotDev(n->local.rotate);
+			if (NameHint(nm)) score += 10.0f;
+			if (!pick->best || score > pick->score) {
+				pick->best = n;
+				pick->score = score;
+			}
+		}
+		for (auto& c : n->GetChildren()) {
+			DoorWalk(c.get(), pick, depth + 1);
+		}
+	}
+
+	std::uint32_t OpenStateOf(RE::TESBoundObject* base, RE::TESObjectREFR* ref)
+	{
+		if (auto* door = base->As<RE::TESObjectDOOR>()) {
+			return static_cast<std::uint32_t>(door->GetOpenState(ref));
+		}
+		if (auto* act = base->As<RE::TESObjectACTI>()) {
+			return static_cast<std::uint32_t>(act->GetOpenState(ref));
+		}
+		return 0;
+	}
+
+	void DoorProbeImpl(RE::TESObjectREFR* ref, const char* prefer, DoorResult* out)
+	{
+		std::memset(out, 0, sizeof(*out));
+		out->rot[0] = out->rot[4] = out->rot[8] = 1.0f;
+		auto* base = ref->GetBaseObject();
+		if (!base) return;
+		out->flags = SkyBridge::kDoorOpenable;
+		out->state = OpenStateOf(base, ref);
+		if (!ref->Is3DLoaded()) return;
+		auto* root = ref->Get3D();
+		if (!root) return;
+		DoorPick pick{ nullptr, -1.0f, prefer, false };
+		DoorWalk(root, &pick, 0);
+		auto* node = pick.best ? pick.best : root;
+		out->hinge[0] = node->world.translate.x;
+		out->hinge[1] = node->world.translate.y;
+		out->hinge[2] = node->world.translate.z;
+		const auto& m = node->world.rotate;
+		for (int r = 0; r < 3; ++r) {
+			for (int c = 0; c < 3; ++c) out->rot[r * 3 + c] = m.entry[r][c];
+		}
+		out->flags |= SkyBridge::kDoorHinge;
+		out->score = pick.score;
+		const char* nm = node->name.c_str();
+		if (nm && *nm) CopyStr(out->node, sizeof(out->node), nm);
+	}
+
+	bool DoorProbeGuarded(RE::TESObjectREFR* ref, const char* prefer, DoorResult* out)
+	{
+		__try {
+			DoorProbeImpl(ref, prefer, out);
+			return true;
+		} __except (EXCEPTION_EXECUTE_HANDLER) {
+			return false;
+		}
+	}
+
+	struct DoorSlot
+	{
+		std::uint32_t id, index;
+		char node[40];
+	};
+	std::vector<DoorSlot> g_doorSlots;
+	std::unordered_map<std::uint32_t, std::string> g_doorNode;
+
+	void NoteDoorFault()
+	{
+		if (++g_doorErrors >= 8 && !g_doorsBroken.load()) {
+			g_doorsBroken.store(true);
+			g_feat.doors = false;
+			SKSE::log::warn("SkyrimUnrealBridge: door probe faulted, disabling hinge streaming for this session");
+		}
+	}
+
+	void ScanDoorMotion();   // defined after ScanWorld
+
 	void IterateCellImpl(RE::TESObjectCELL* cell, void* ctx, void (*thunk)(void*, RE::TESObjectREFR*))
 	{
 		cell->ForEachReference([=](RE::TESObjectREFR* r) {
@@ -650,6 +869,7 @@ namespace
 		if (!g_world || g_worldBroken.load() || !player || !tes || !player->Is3DLoaded()) {
 			return;
 		}
+		RefreshFeatures();
 		reinterpret_cast<SkyBridge::WorldHeader*>(g_world)->pad |= 0x1u;          // 0x1 passed preconditions
 		static WorldScratch s;
 		s.refs.clear(); s.lights.clear(); s.modelIndex.clear(); s.models.clear();
@@ -736,6 +956,44 @@ namespace
 		}
 		CollectLightsGuarded(&s);
 
+		// Probe doors before the seqlock is taken so a slow hinge walk does not stall Unreal's world read.
+		std::vector<SkyBridge::WAnim> anims;
+		std::vector<DoorSlot> slots;
+		if (g_feat.doors) {
+			anims.resize(s.refs.size());
+			for (std::size_t i = 0; i < s.refs.size() && !g_doorsBroken.load(); ++i) {
+				const std::string& model = s.models[s.refs[i].model];
+				auto* ref = RE::TESForm::LookupByID<RE::TESObjectREFR>(s.refs[i].id);
+				auto* base = ref ? ref->GetBaseObject() : nullptr;
+				if (!ref || !base || !WantDoorAnim(base->GetFormType(), model)) continue;
+				const char* prefer = nullptr;
+				auto it = g_doorNode.find(s.refs[i].id);
+				if (it != g_doorNode.end()) prefer = it->second.c_str();
+				DoorResult dr{};
+				if (!DoorProbeGuarded(ref, prefer, &dr)) {
+					NoteDoorFault();
+					continue;
+				}
+				anims[i].state = dr.state;
+				anims[i].flags = dr.flags;
+				std::memcpy(anims[i].hinge, dr.hinge, sizeof(dr.hinge));
+				std::memcpy(anims[i].rot, dr.rot, sizeof(dr.rot));
+				if (dr.node[0] && dr.score >= 1.0f) {
+					g_doorNode[s.refs[i].id] = dr.node;
+					if (g_doorNode.size() > 4096) g_doorNode.clear();
+				}
+				DoorSlot slot{};
+				slot.id = s.refs[i].id;
+				slot.index = static_cast<std::uint32_t>(i);
+				auto locked = g_doorNode.find(s.refs[i].id);
+				if (locked != g_doorNode.end()) {
+					std::strncpy(slot.node, locked->second.c_str(), sizeof(slot.node) - 1);
+					slot.node[sizeof(slot.node) - 1] = 0;
+				}
+				slots.push_back(slot);
+			}
+		}
+
 		auto* h = reinterpret_cast<SkyBridge::WorldHeader*>(g_world);
 		h->seq++;  // odd: writing
 		std::memset(g_world + SkyBridge::kWorldModelsOff, 0, std::size_t(SkyBridge::kMaxModels) * SkyBridge::kModelLen);
@@ -748,7 +1006,76 @@ namespace
 		h->nModels = static_cast<std::uint32_t>(s.models.size());
 		h->nLights = static_cast<std::uint32_t>(s.lights.size());
 		h->tick++;
+
+		auto* ah = reinterpret_cast<SkyBridge::WAnimHeader*>(g_world + SkyBridge::kWorldAnimOff);
+		ah->magic = SkyBridge::kAnimMagic;
+		ah->version = 1;
+		ah->seq++;
+		if (!anims.empty()) {
+			std::memcpy(g_world + SkyBridge::kWorldAnimOff + sizeof(SkyBridge::WAnimHeader), anims.data(), anims.size() * sizeof(SkyBridge::WAnim));
+		}
+		ah->nAnims = static_cast<std::uint32_t>(anims.size());
+		ah->seq++;
+		g_doorSlots.swap(slots);
 		h->seq++;  // even: stable
+	}
+
+	// Between world scans, refresh hinge transforms for the doors the last scan marked. Same game thread as ScanWorld.
+	void ScanDoorMotion()
+	{
+		if (!g_world) return;
+		RefreshFeatures();
+		auto* wh = reinterpret_cast<SkyBridge::WorldHeader*>(g_world);
+		auto* ah = reinterpret_cast<SkyBridge::WAnimHeader*>(g_world + SkyBridge::kWorldAnimOff);
+		if (wh->version < SkyBridge::kWorldVersion || ah->magic != SkyBridge::kAnimMagic) return;
+		if (!g_feat.doors) {
+			if (ah->nAnims != 0 && (ah->seq % 2) == 0) {
+				ah->seq++;
+				ah->nAnims = 0;
+				ah->seq++;
+				g_doorSlots.clear();
+			}
+			return;
+		}
+		if (g_doorSlots.empty() || (wh->seq & 1) || (ah->seq & 1)) return;
+		auto* player = RE::PlayerCharacter::GetSingleton();
+		if (!player || !player->Is3DLoaded()) return;
+		const auto pp = player->GetPosition();
+		const std::uint32_t nAnims = ah->nAnims;
+		struct Hit { std::uint32_t index; DoorResult dr; };
+		std::vector<Hit> hits;
+		int looked = 0;
+		for (auto& slot : g_doorSlots) {
+			if (looked >= 192 || g_doorsBroken.load()) break;
+			if (slot.index >= nAnims) continue;
+			auto* ref = RE::TESForm::LookupByID<RE::TESObjectREFR>(slot.id);
+			if (!ref) continue;
+			const auto p = ref->GetPosition();
+			if (std::fabs(p.x - pp.x) + std::fabs(p.y - pp.y) > 16000.0f) continue;
+			++looked;
+			DoorResult dr{};
+			if (!DoorProbeGuarded(ref, slot.node[0] ? slot.node : nullptr, &dr)) {
+				NoteDoorFault();
+				continue;
+			}
+			if (!slot.node[0] && dr.node[0] && dr.score >= 1.0f) {
+				std::strncpy(slot.node, dr.node, sizeof(slot.node) - 1);
+				slot.node[sizeof(slot.node) - 1] = 0;
+				g_doorNode[slot.id] = slot.node;
+			}
+			hits.push_back(Hit{ slot.index, dr });
+		}
+		if ((ah->seq & 1) || (wh->seq & 1)) return;   // a world scan started; drop this sample
+		ah->seq++;
+		auto* base = reinterpret_cast<SkyBridge::WAnim*>(g_world + SkyBridge::kWorldAnimOff + sizeof(SkyBridge::WAnimHeader));
+		for (const auto& hit : hits) {
+			if (hit.index >= ah->nAnims) continue;
+			base[hit.index].state = hit.dr.state;
+			base[hit.index].flags = hit.dr.flags;
+			std::memcpy(base[hit.index].hinge, hit.dr.hinge, sizeof(hit.dr.hinge));
+			std::memcpy(base[hit.index].rot, hit.dr.rot, sizeof(hit.dr.rot));
+		}
+		ah->seq++;
 	}
 
 	// ---------------------------------------------------------------- actor pose stream (see BridgeShared.h)
@@ -794,10 +1121,22 @@ namespace
 		q[0] = x; q[1] = y; q[2] = z; q[3] = w;
 	}
 
-	// Depth-first over the named NiNodes of an actor's 3D tree (geometry skipped); parent index is the nearest listed ancestor.
-	void CollectBones(RE::NiAVObject* o, int parent, SkyBridge::ActorPose* ap, int depth)
+	// Cloth/hair bones for one actor. Only filled when the physicsbones flag is on; the body pose above stays 320 slots.
+	struct PhysList
 	{
-		if (!o || depth > 64 || ap->nBones >= SkyBridge::kMaxBones) {
+		SkyBridge::PhysBone bones[SkyBridge::kMaxPhysBones];
+		std::uint32_t n = 0;
+	};
+
+	// Depth-first over the named NiNodes of an actor's 3D tree (geometry skipped); parent index is the nearest listed ancestor.
+	// With phys == nullptr the walk is the historical one: helper nodes (CME, MOV, HDT, Weapon, ...) are not recorded.
+	// With phys set, those same body slots are unchanged and cloth/hair names that were skipped are appended to phys.
+	void CollectBones(RE::NiAVObject* o, int parent, SkyBridge::ActorPose* ap, int depth, PhysList* phys)
+	{
+		if (!o || depth > 64) {
+			return;
+		}
+		if (!phys && ap->nBones >= SkyBridge::kMaxBones) {
 			return;
 		}
 		auto* n = o->AsNode();
@@ -806,13 +1145,14 @@ namespace
 		}
 		int me = parent;
 		const char* nm = n->name.c_str();
-		// mod physics / weapon-mount helper nodes (CME, MOV, HDT, Weapon*, ...) do not drive the visible skeleton
+		// mod physics / weapon-mount helper nodes (CME, MOV, HDT, Weapon*, ...) do not drive the body skeleton
 		static const char* const kSkip[] = { "CME ", "MOV ", "HDT ", "Weapon", "Default ", "Ankle ", "Reverse ", "Extra", "Back ", "Quiver", "Shield" };
 		bool skip = !nm || !*nm || std::strchr(nm, '(') != nullptr;
 		for (auto* pre : kSkip) {
 			if (!skip && std::strncmp(nm, pre, std::strlen(pre)) == 0) skip = true;
 		}
-		if (!skip) {
+		bool recorded = false;
+		if (!skip && ap->nBones < SkyBridge::kMaxBones) {
 			const int idx = BoneNameIndex(nm);
 			if (idx >= 0) {
 				auto& b = ap->bones[ap->nBones];
@@ -821,16 +1161,29 @@ namespace
 				b.pos[0] = n->world.translate.x; b.pos[1] = n->world.translate.y; b.pos[2] = n->world.translate.z;
 				MatToQuat(n->world.rotate, b.quat);
 				me = static_cast<int>(ap->nBones++);
+				recorded = true;
 			}
 		}
+		if (phys && !recorded && phys->n < SkyBridge::kMaxPhysBones && IsClothHairBone(nm)) {
+			auto& b = phys->bones[phys->n++];
+			std::memset(&b, 0, sizeof(b));
+			CopyStr(b.name, sizeof(b.name), nm);
+			b.parent = -1;
+			b.pos[0] = n->world.translate.x; b.pos[1] = n->world.translate.y; b.pos[2] = n->world.translate.z;
+			MatToQuat(n->world.rotate, b.quat);
+		}
+		if (!phys && ap->nBones >= SkyBridge::kMaxBones) {
+			return;
+		}
 		for (auto& c : n->GetChildren()) {
-			CollectBones(c.get(), me, ap, depth + 1);
+			CollectBones(c.get(), me, ap, depth + 1, phys);
 		}
 	}
 
-	void FillActorImpl(RE::Actor* a, SkyBridge::ActorPose* ap)
+	void FillActorImpl(RE::Actor* a, SkyBridge::ActorPose* ap, PhysList* phys)
 	{
 		std::memset(ap, 0, sizeof(*ap));
+		if (phys) phys->n = 0;
 		ap->id = a->GetFormID();
 		auto* base = a->GetActorBase();
 		ap->baseId = base ? base->GetFormID() : 0;
@@ -849,13 +1202,13 @@ namespace
 			}
 		}
 		CopyStr(ap->name, sizeof(ap->name), a->GetDisplayFullName());
-		CollectBones(a->Get3D(), -1, ap, 0);
+		CollectBones(a->Get3D(), -1, ap, 0, phys);
 	}
 
-	bool FillActorGuarded(RE::Actor* a, SkyBridge::ActorPose* ap)
+	bool FillActorGuarded(RE::Actor* a, SkyBridge::ActorPose* ap, PhysList* phys)
 	{
 		__try {
-			FillActorImpl(a, ap);
+			FillActorImpl(a, ap, phys);
 			return true;
 		} __except (EXCEPTION_EXECUTE_HANDLER) {
 			return false;
@@ -891,18 +1244,22 @@ namespace
 		if (!g_actors || !player || !player->Is3DLoaded()) {
 			return;
 		}
+		RefreshFeatures();
 		static std::vector<RE::Actor*>                 list;
 		static std::vector<SkyBridge::ActorPose>       poses(SkyBridge::kMaxActors);
+		static std::vector<PhysList>                   physLists(SkyBridge::kMaxActors);
 		list.clear();
 		list.push_back(player);
 		ActorListGuarded(&list);
 		std::uint32_t n = 0;
 		std::unordered_set<RE::Actor*> seen;
+		const bool physOn = g_feat.phys;
 		for (auto* a : list) {
 			if (n >= SkyBridge::kMaxActors || !seen.insert(a).second) {
 				continue;
 			}
-			if (FillActorGuarded(a, &poses[n]) && poses[n].nBones > 0) {
+			PhysList* pl = physOn ? &physLists[n] : nullptr;
+			if (FillActorGuarded(a, &poses[n], pl) && poses[n].nBones > 0) {
 				++n;
 			}
 		}
@@ -915,6 +1272,22 @@ namespace
 		h->nBoneNames = static_cast<std::uint32_t>(g_boneNames.size());
 		h->nActors = n;
 		h->tick++;
+		auto* ph = reinterpret_cast<SkyBridge::PhysHeader*>(g_actors + SkyBridge::kActorPhysOff);
+		ph->magic = SkyBridge::kPhysMagic;
+		ph->version = 1;
+		ph->nActors = n;
+		for (std::uint32_t i = 0; i < n; ++i) {
+			auto* dst = reinterpret_cast<SkyBridge::PhysActor*>(
+				g_actors + SkyBridge::kActorPhysOff + sizeof(SkyBridge::PhysHeader) + std::size_t(i) * sizeof(SkyBridge::PhysActor));
+			std::memset(dst, 0, sizeof(*dst));
+			dst->id = poses[i].id;
+			if (physOn && physLists[i].n > 0) {
+				dst->nBones = physLists[i].n;
+				if (dst->nBones > SkyBridge::kMaxPhysBones) dst->nBones = SkyBridge::kMaxPhysBones;
+				std::memcpy(dst->bones, physLists[i].bones, std::size_t(dst->nBones) * sizeof(SkyBridge::PhysBone));
+			}
+		}
+		ph->seq = h->seq + 1;
 		h->seq++;  // even: stable
 	}
 
@@ -1090,7 +1463,10 @@ namespace
 		std::memset(g_actors, 0, SkyBridge::kActorsSize);
 		auto* hd = reinterpret_cast<SkyBridge::ActorHeader*>(g_actors);
 		hd->magic = SkyBridge::kActorsMagic;
-		hd->version = 1;
+		hd->version = SkyBridge::kActorsVersion;
+		auto* ph = reinterpret_cast<SkyBridge::PhysHeader*>(g_actors + SkyBridge::kActorPhysOff);
+		ph->magic = SkyBridge::kPhysMagic;
+		ph->version = 1;
 		return true;
 	}
 
@@ -1107,7 +1483,10 @@ namespace
 		std::memset(g_world, 0, SkyBridge::kWorldSize);
 		auto* hd = reinterpret_cast<SkyBridge::WorldHeader*>(g_world);
 		hd->magic = SkyBridge::kWorldMagic;
-		hd->version = 1;
+		hd->version = SkyBridge::kWorldVersion;
+		auto* ah = reinterpret_cast<SkyBridge::WAnimHeader*>(g_world + SkyBridge::kWorldAnimOff);
+		ah->magic = SkyBridge::kAnimMagic;
+		ah->version = 1;
 		return true;
 	}
 
@@ -1152,4 +1531,4 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 
 // build variant 1 2026-10-27T14:15:04.7369776-07:00
 
-// rebuild 1
+// rebuild 2 door hinges + cloth/hair bones

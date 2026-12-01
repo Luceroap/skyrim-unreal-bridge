@@ -53,7 +53,7 @@ NPC poses and gear through shared memory; an Unreal editor (driven by Python) mi
 2. **Lighting realism:** Lumen + hardware RT works (see `tools/max_quality.py`); keep scattering low (strong light scattering washed everything out). Sun colour by elevation is hand-tuned in `showcase_shot.py`/`photo_keys.py`: not validated against a reference. Night torches work (22 lit lights streamed) but streamed lights are 1 m above brazier bowls and flames (`fire_fx.py`) float ~30 cm too high; bowls have no coals.
 3. **Performance:** GPU saturated by Skyrim (Community Shaders) + Unreal at once; capped Unreal at 45 fps (GPU 90% -> 55%). Next: cull/simplify far geometry behind the new mountain haze (`mountain_mist.py`), instancing (HISM) for thousands of Python-spawned actors, find the editor memory growth.
 4. **NPCs:** weapons, helmet hair hiding, dragons never verified live. Creatures: cow works.
-5. Missing: dynamic doors/objects, DLSS (official plugin), the one space-named model (`clutter/chopping block/axe01.nif`, 3 refs).
+5. Door hinges and NPC cloth/hair bones are implemented but off until a flag file exists (`notes/TEST_DOORS_AND_PHYSICS.md`). Still missing: other dynamic objects, DLSS (official plugin), the one space-named model (`clutter/chopping block/axe01.nif`, 3 refs).
 6. Open question list: `notes/open_questions.md` (generated from the local model's notes; treat as leads).
 
 ## 5. How to work efficiently (token budget)
