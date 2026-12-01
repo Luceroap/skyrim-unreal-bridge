@@ -423,6 +423,71 @@ def restore_skyrim():
     print("Skyrim restored")
 
 
+INTRO_BACKUP = r"C:\Users\Aidan\SkyrimBackups\test_launch_intro_original.json"
+
+
+def _skyrim_ini():
+    """Skyrim.ini next to SkyrimPrefs.ini. OneDrive first, then the plain Documents path."""
+    user = os.environ.get("USERPROFILE", "")
+    rel = os.path.join("Documents", "My Games", "Skyrim Special Edition", "Skyrim.ini")
+    for path in (os.path.join(user, "OneDrive", rel), os.path.join(user, rel)):
+        if os.path.exists(path):
+            return path
+    return os.path.join(user, "OneDrive", rel)
+
+
+def _plugins_dir():
+    return os.path.join(GAME, "Data", "SKSE", "Plugins")
+
+
+def arm_test_launch(save, cell, stable, timeout):
+    """Write the flag file, keep .autoload, blank sIntroSequence (backed up)."""
+    import tools.test_launch as tl
+    flag = os.path.join(_plugins_dir(), tl.FLAG_NAME)
+    autoload = os.path.join(_plugins_dir(), tl.AUTOLOAD_NAME)
+    tl.write_flag_file(flag, save=save or "", cell=cell or "", stable=stable, timeout=timeout)
+    created = tl.ensure_empty_autoload(autoload)
+    ini = _skyrim_ini()
+    changed = tl.apply_intro_skip(ini, INTRO_BACKUP, os.path.dirname(INTRO_BACKUP))
+    print("test launch armed: " + flag)
+    if created:
+        print("created an empty autoload flag (newest save): " + autoload)
+    if changed:
+        print("cleared sIntroSequence in %s (undo: --test-launch-off)" % ini)
+    elif not os.path.exists(ini):
+        print("Skyrim.ini was not found; the plugin still tries to blank sIntroSequence in memory")
+
+
+def disarm_test_launch():
+    """Delete the flag file and put sIntroSequence back. Close Skyrim first so it does not rewrite the ini."""
+    import tools.test_launch as tl
+    flag = os.path.join(_plugins_dir(), tl.FLAG_NAME)
+    if os.path.exists(flag):
+        os.remove(flag)
+        print("removed " + flag)
+    else:
+        print("no test launch flag file")
+    if running("SkyrimSE.exe"):
+        print("Skyrim is running. Close it, then run --test-launch-off again to restore sIntroSequence.")
+        return
+    ini = _skyrim_ini()
+    if tl.undo_intro_skip(ini, INTRO_BACKUP):
+        print("restored sIntroSequence in " + ini)
+    else:
+        print("no intro backup to restore")
+
+
+def wait_for_test_launch(timeout):
+    from tools.test_launch import result_code, wait_ready
+    from tools.wait_ready import describe, windows_read_once
+    print("waiting for the test launch to report ready...")
+    view = wait_ready(windows_read_once, timeout=timeout, poll=0.5, on_change=lambda v: print(describe(v), flush=True))
+    print(describe(view))
+    code = result_code(view)
+    if code != 0:
+        sys.exit(code)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--ue-only", action="store_true", help="minimize Skyrim and show only Unreal")
@@ -436,7 +501,16 @@ def main():
     ap.add_argument("--remaster-off", action="store_true")
     ap.add_argument("--skyrim-profile-off", action="store_true", help="restore Skyrim's own graphics settings")
     ap.add_argument("--full-skyrim-graphics", action="store_true", help="do not apply the low-cost Skyrim profile at launch")
+    ap.add_argument("--test-launch", action="store_true",
+                    help="opt-in headless start: skip the intro, dismiss the main menu, load a save, signal ready")
+    ap.add_argument("--test-launch-off", action="store_true", help="delete the test-launch flag and restore sIntroSequence")
+    ap.add_argument("--test-save", default="", help="save name, stem, or substring (empty = newest)")
+    ap.add_argument("--test-cell", default="", help="optional coc editor id, e.g. WhiterunBanneredMare")
+    ap.add_argument("--test-stable", type=int, default=8, help="seconds the cell must stay loaded before ready")
+    ap.add_argument("--test-timeout", type=int, default=180)
     a = ap.parse_args()
+    if a.test_launch_off:
+        disarm_test_launch(); return
     if a.skyrim_profile_off:
         skyrim_profile(False); return
     if a.remaster:
@@ -452,6 +526,10 @@ def main():
     if a.overlay_only:
         overlay(a.opacity); return
 
+    if a.test_launch and running("SkyrimSE.exe"):
+        sys.exit("Skyrim is already running. Close it, then run --test-launch (the plugin reads the flag at startup).")
+    if a.test_launch:
+        arm_test_launch(a.test_save, a.test_cell, a.test_stable, a.test_timeout)
     install_plugin()
     if not a.full_skyrim_graphics:
         skyrim_profile(True)
@@ -463,18 +541,22 @@ def main():
                 break
             subprocess.run(["taskkill", "/F", "/IM", "SkyrimSELauncher.exe"], capture_output=True)   # Bethesda launcher got in the way
             time.sleep(2)
-    print("waiting for Skyrim to stream data...")
-    t0 = time.time()
-    while time.time() - t0 < 360:
-        f = stream_frame()
-        if f:
-            break
-        if not running("SkyrimSE.exe"):
-            sys.exit("Skyrim exited (no data). Check the SKSE log / crash logs; see README.")
-        time.sleep(4)
+    if a.test_launch:
+        wait_for_test_launch(a.test_timeout)
+        print("test launch is ready.")
     else:
-        sys.exit("No data from the plugin (blocked by Smart App Control? see README).")
-    print("Skyrim is streaming (frame %d). Give it ~30 s to settle before dumping references." % f)
+        print("waiting for Skyrim to stream data...")
+        t0 = time.time()
+        while time.time() - t0 < 360:
+            f = stream_frame()
+            if f:
+                break
+            if not running("SkyrimSE.exe"):
+                sys.exit("Skyrim exited (no data). Check the SKSE log / crash logs; see README.")
+            time.sleep(4)
+        else:
+            sys.exit("No data from the plugin (blocked by Smart App Control? see README).")
+        print("Skyrim is streaming (frame %d). Give it ~30 s to settle before dumping references." % f)
 
     if not running("UnrealEditor.exe") and not a.skyrim_only:
         subprocess.Popen([UE, os.path.join(ROOT, "unreal", "SkyBridge", "SkyBridge.uproject"), "-game", "-windowed", "-ResX=1280", "-ResY=720"])

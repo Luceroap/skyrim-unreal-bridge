@@ -15,6 +15,7 @@
 #include <windows.h>
 
 #include "../../shared/BridgeShared.h"
+#include "test_launch.h"
 
 namespace
 {
@@ -109,6 +110,7 @@ namespace
 		if (!player || !cam || !player->Is3DLoaded()) {
 			p->seq++;
 			p->uiFlags = UiFlags(player);
+			TestLaunch::CopyInto(p);
 			p->seq++;
 			return;
 		}
@@ -189,21 +191,16 @@ namespace
 			CopyStr(p->worldspaceName, sizeof p->worldspaceName, ws->GetName());
 		}
 
+		TestLaunch::CopyInto(p);
 		p->seq++;  // even: stable
 	}
 
-	// Opt-in: if Data/SKSE/Plugins/SkyrimUnrealBridge.autoload exists, load the newest save from the main menu.
+	// Opt-in: if Data/SKSE/Plugins/SkyrimUnrealBridge.autoload exists, load a save from the main menu.
+	// An empty file still loads the newest save. A name in the file (or `save=<name>`) loads that save.
+	// The headless test launch has its own loader, so this stays quiet while that flag is on.
 	void AutoLoadLatestSave()
 	{
-		namespace fs = std::filesystem;
-		if (!fs::exists(fs::path("Data/SKSE/Plugins/SkyrimUnrealBridge.autoload"))) {
-			return;
-		}
-		SKSE::GetTaskInterface()->AddTask([] {
-			if (auto* mgr = RE::BGSSaveLoadManager::GetSingleton()) {
-				mgr->LoadMostRecentSaveGame();
-			}
-		});
+		TestLaunch::LoadFromAutoloadFile();
 	}
 
 	// Debug/alignment aid: if Data/SKSE/Plugins/SkyrimUnrealBridge.dump exists, write every loaded reference with a model
@@ -368,6 +365,9 @@ namespace
 
 	void AutoLoadRetryThread()   // separate thread so waiting for a save to load never blocks the live data stream
 	{
+		if (TestLaunch::Active()) {
+			return;  // one loader only: a second Load during a load hangs the game
+		}
 		std::this_thread::sleep_for(std::chrono::seconds(12));  // let the main menu come up
 		// Keep trying until a world is loaded (a main-menu pop-up can swallow the first call), but only ever call the loader while the
 		// main menu is up and nothing is loading, and never twice within ~90 s: a second call during a load hangs the game.
@@ -1133,6 +1133,14 @@ namespace
 	}
 }
 
+namespace TestLaunch
+{
+	SkyBridge::Packet* PacketPointer()
+	{
+		return g_packet;
+	}
+}
+
 SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 {
 	SKSE::Init(a_skse);
@@ -1141,8 +1149,10 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 		return true;
 	}
 	SKSE::log::info("SkyrimUnrealBridge: shared memory ready, packet size {}", sizeof(SkyBridge::Packet));
+	TestLaunch::OnPluginLoad();
 	SKSE::GetMessagingInterface()->RegisterListener([](SKSE::MessagingInterface::Message* m) {
 		if (m->type == SKSE::MessagingInterface::kDataLoaded) {
+			TestLaunch::OnDataLoaded();
 			std::thread(PumpThread).detach();
 			SKSE::log::info("SkyrimUnrealBridge: streaming started");
 		}
