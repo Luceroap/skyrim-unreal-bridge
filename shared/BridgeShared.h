@@ -1,13 +1,28 @@
 // Shared-memory layout between the SKSE plugin (writer) and Unreal (reader).
 // Mapping name: "Local\\SkyrimUnrealBridge_v1". Skyrim world coordinates (units, X east, Y north, Z up).
 #pragma once
+#include <cstddef>
 #include <cstdint>
 
 namespace SkyBridge
 {
 	constexpr const wchar_t* kMappingName = L"Local\\SkyrimUnrealBridge_v1";
 	constexpr std::uint32_t kMagic = 0x42554B53;  // 'SKUB'
-	constexpr std::uint32_t kVersion = 3;
+	constexpr std::uint32_t kVersion = 4;
+
+	// Packet::launchState (version 4). 0 when the test-launch flag file is absent.
+	constexpr std::uint32_t kLaunchIdle = 0;
+	constexpr std::uint32_t kLaunchBooting = 1;
+	constexpr std::uint32_t kLaunchMenus = 2;     // main menu / dismissing blocking popups
+	constexpr std::uint32_t kLaunchLoading = 3;   // save load in progress
+	constexpr std::uint32_t kLaunchInWorld = 4;   // waiting for the cell to stay loaded (and an optional coc)
+	constexpr std::uint32_t kLaunchReady = 5;     // test may proceed
+	constexpr std::uint32_t kLaunchFailed = 6;
+
+	// Packet::launchFlags
+	constexpr std::uint32_t kLaunchFlagActive = 1u << 0;
+	constexpr std::uint32_t kLaunchFlagReady = 1u << 1;
+	constexpr std::uint32_t kLaunchFlagFailed = 1u << 2;
 
 	// Packet::uiFlags
 	constexpr std::uint32_t kUiShowSkyrim = 1u << 0;   // a menu, dialogue, loading screen or the main menu is up: show Skyrim's frame
@@ -48,8 +63,17 @@ namespace SkyBridge
 		float fogNear, fogFar, windSpeed;
 		// ---- version 3 (appended; older readers just ignore the tail)
 		char crosshair[64];                        // what the crosshair points at: "<verb>\t<name>", e.g. "Talk\tSigurd" (empty if nothing)
+		// ---- version 4 (appended; a version 1/2/3 reader stops before this)
+		std::uint32_t launchState;                 // kLaunch*
+		std::uint32_t launchFlags;                 // kLaunchFlag*
+		char launchDetail[64];                     // short status, e.g. "loading Quicksave0" or the failure reason
 	};
 #pragma pack(pop)
+	static_assert(offsetof(Packet, crosshair) == 436, "v3 crosshair moved; only append fields");
+	static_assert(offsetof(Packet, launchState) == 500, "v4 launchState must stay at the v3 tail");
+	static_assert(offsetof(Packet, launchFlags) == 504, "v4 launchFlags");
+	static_assert(offsetof(Packet, launchDetail) == 508, "v4 launchDetail");
+	static_assert(sizeof(Packet) == 572, "packet size changed; append only and bump kVersion");
 
 	// ---- World stream (second mapping): every nearby placed object + active lights, updated ~1 Hz ----
 	// Layout: WorldHeader | char models[kMaxModels][kModelLen] | WRef refs[kMaxRefs] | WLight lights[kMaxLights]

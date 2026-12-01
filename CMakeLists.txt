@@ -13,7 +13,7 @@ add_commonlibsse_plugin(SkyrimUnrealBridge
 	AUTHOR "Aidan"
 	VERSION 0.1.0
 	USE_ADDRESS_LIBRARY
-	SOURCES plugin/src/main.cpp)
+	SOURCES plugin/src/main.cpp plugin/src/test_launch.cpp)
 
 target_compile_features(SkyrimUnrealBridge PRIVATE cxx_std_23)
 target_precompile_headers(SkyrimUnrealBridge PRIVATE
