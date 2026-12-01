@@ -14,7 +14,7 @@ sun god rays scaled with haze, smoky torch-lit interiors. `flicker` animates nea
 import math, os, re, time
 import unreal
 
-AREA = r"C:\Users\Aidan\SkyrimUnrealBridge\area2"
+from sb_paths import AREA
 QUALITY_FILE = os.path.join(AREA, "quality.txt")
 MIE_DEFAULT = 0.003996                       # SkyAtmosphereComponent default Mie scattering scale
 

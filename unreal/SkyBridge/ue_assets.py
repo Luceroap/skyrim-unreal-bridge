@@ -2,7 +2,7 @@
 import os, glob, shutil
 import unreal
 
-AREA = r"C:\Users\Aidan\SkyrimUnrealBridge\area2"
+from sb_paths import AREA
 at = unreal.AssetToolsHelpers.get_asset_tools()
 mel = unreal.MaterialEditingLibrary
 eal = unreal.EditorAssetLibrary

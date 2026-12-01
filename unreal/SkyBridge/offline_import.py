@@ -5,9 +5,10 @@ Env: OFFLINE_LIMIT (max models this run, 0 = all), OFFLINE_MINUTES (time budget,
 import os, sys, time
 import unreal
 
-ROOT = r"C:\Users\Aidan\SkyrimUnrealBridge"
-AREA = os.path.join(ROOT, "area2")
-sys.path.insert(0, os.path.join(ROOT, "unreal", "SkyBridge"))
+_HERE = os.path.dirname(os.path.abspath(__file__))
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+from sb_paths import ROOT, AREA
 import ue_assets
 
 eal = unreal.EditorAssetLibrary

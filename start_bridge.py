@@ -3,10 +3,12 @@
 Starts Skyrim via SKSE (auto-loads your newest save), waits for live data, opens Unreal, then (optionally) turns the Unreal
 window into a click-through, semi-transparent, non-focus-stealing overlay over Skyrim. Skyrim must be borderless/windowed."""
 import argparse, ctypes, ctypes.wintypes as wt, os, struct, subprocess, sys, time
+import bridge_config
+import bridge_shm
 
-ROOT = r"C:\Users\Aidan\SkyrimUnrealBridge"
-GAME = r"D:\SteamLibrary\steamapps\common\Skyrim Special Edition"
-UE = r"D:\UE_5.8\Engine\Binaries\Win64\UnrealEditor.exe"
+ROOT = bridge_config.ROOT
+GAME = bridge_config.GAME
+UE = bridge_config.UE
 user32, kernel32 = ctypes.windll.user32, ctypes.windll.kernel32
 # remaster_watch (pythonw, no console) polls these every second: without CREATE_NO_WINDOW each call opened a terminal
 # window that stole focus from Skyrim (which pauses when it loses focus)
@@ -20,15 +22,24 @@ def running(exe):
 
 def stream_frame():
     """Frame counter from the plugin's shared memory, or None."""
-    kernel32.OpenFileMappingW.restype = ctypes.c_void_p
-    kernel32.MapViewOfFile.restype = ctypes.c_void_p
-    kernel32.MapViewOfFile.argtypes = [ctypes.c_void_p, wt.DWORD, wt.DWORD, wt.DWORD, ctypes.c_size_t]
+    bridge_shm.prepare(kernel32)
     h = kernel32.OpenFileMappingW(4, False, "Local\\SkyrimUnrealBridge_v1")
     if not h:
         return None
     p = kernel32.MapViewOfFile(h, 4, 0, 0, 0)
-    magic, ver, seq, frame = struct.unpack("<4I", ctypes.string_at(p, 16))
-    kernel32.UnmapViewOfFile(ctypes.c_void_p(p)); kernel32.CloseHandle(ctypes.c_void_p(h))
+    if not p:
+        kernel32.CloseHandle(h)
+        return None
+    try:
+        data = bridge_shm.read_view(p, 16)
+    finally:
+        kernel32.UnmapViewOfFile(p)
+        kernel32.CloseHandle(h)
+    if not data:
+        return None
+    magic, ver, seq, frame = struct.unpack("<4I", data)
+    if magic != 0x42554B53:
+        return None
     return frame
 
 
@@ -270,7 +281,7 @@ def install_plugin():
     if test.returncode:
         print("new plugin build did not load (Smart App Control?), keeping the installed one:", test.stderr.strip()[-200:]); return
     if os.path.exists(dst):
-        bak = os.path.join(r"C:\Users\Aidan\SkyrimBackups", "SkyrimUnrealBridge.%s.dll" % time.strftime("%Y%m%d-%H%M%S"))
+        bak = os.path.join(bridge_config.BACKUPS, "SkyrimUnrealBridge.%s.dll" % time.strftime("%Y%m%d-%H%M%S"))
         os.makedirs(os.path.dirname(bak), exist_ok=True)
         shutil.copy2(dst, bak)
         print("backed up the installed plugin to " + bak)
@@ -278,10 +289,10 @@ def install_plugin():
     print("installed the new plugin build")
 
 
-SKYRIM_PREFS = os.path.join(os.environ["USERPROFILE"], r"OneDrive\Documents\My Games\Skyrim Special Edition\SkyrimPrefs.ini")
+SKYRIM_PREFS = bridge_config.PREFS
 DISPLAY_TWEAKS = os.path.join(GAME, r"Data\SKSE\Plugins\SSEDisplayTweaks.ini")
 COMMUNITY_SHADERS = os.path.join(GAME, r"Data\SKSE\Plugins\CommunityShaders\SettingsUser.json")
-PROFILE_BACKUP = r"C:\Users\Aidan\SkyrimBackups\remaster_profile_original.json"
+PROFILE_BACKUP = os.path.join(bridge_config.BACKUPS, "remaster_profile_original.json")
 # Skyrim's own frame is hidden under Unreal's, so render it cheaply: it only has to drive the camera and the world stream.
 REMASTER_PROFILE = {
     SKYRIM_PREFS: {"iShadowMapResolution": "1024", "fShadowDistance": "2000.0000", "bSAOEnable": "0",

@@ -17,7 +17,7 @@ with weight are sampled (dynamic branch), normal maps, VCLR tint, MPC_Weather we
 import json, math, os, time
 import unreal
 
-AREA = r"C:\Users\Aidan\SkyrimUnrealBridge\area2"
+from sb_paths import AREA
 OUT = os.path.join(AREA, "landterrain")
 DEST = "/Game/LandTerrain"
 FOLDER = "SkyBridge/LandTerrain"

@@ -13,7 +13,9 @@
 #include "Serialization/JsonSerializer.h"
 #include "Misc/FileHelper.h"
 #include "Misc/Paths.h"
+#include "HAL/PlatformMisc.h"
 #include "HAL/PlatformTime.h"
+#include <atomic>
 #include "Windows/AllowWindowsPlatformTypes.h"
 #include <windows.h>
 #include "Windows/HideWindowsPlatformTypes.h"
@@ -178,7 +180,27 @@ static FRestSkeleton& LoadRest(USkyNpcRuntime::FImpl& I, const FString& Key)
 	FRestSkeleton& R = I.Rests.Add(Key);
 	for (int32 k = 0; k < NumLimbs; ++k) R.Limb[k] = INDEX_NONE;
 	const FString File = FString::Printf(TEXT("area2/npc/skin/skeleton_%s.json"), *Key);
-	const FString Cands[2] = { FPaths::Combine(FPaths::ProjectDir(), File), FPaths::Combine(TEXT("C:/Users/Aidan/SkyrimUnrealBridge"), File) };
+	FString Root = FPlatformMisc::GetEnvironmentVariable(TEXT("SKYBRIDGE_ROOT"));
+	const FString Rel = FPaths::ConvertRelativePathToFull(FPaths::ProjectDir(), TEXT("../.."));
+	if (Root.IsEmpty() || !FPaths::DirectoryExists(Root))
+	{
+		FString TextCfg;
+		const FString CfgPath = FPaths::Combine(Rel, TEXT("bridge_config.json"));
+		TSharedPtr<FJsonObject> Obj;
+		if (FFileHelper::LoadFileToString(TextCfg, *CfgPath) &&
+			FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(TextCfg), Obj) && Obj.IsValid())
+		{
+			FString FromFile;
+			if (Obj->TryGetStringField(TEXT("root"), FromFile) && !FromFile.IsEmpty() && FPaths::DirectoryExists(FromFile))
+				Root = FromFile;
+		}
+	}
+	if (Root.IsEmpty()) Root = Rel;
+	const FString Cands[3] = {
+		FPaths::Combine(FPaths::ProjectDir(), File),
+		FPaths::Combine(Root, File),
+		FPaths::Combine(Rel, File)
+	};
 	FString Text;
 	for (const FString& C : Cands) if (FFileHelper::LoadFileToString(Text, *C)) break;
 	TArray<TSharedPtr<FJsonValue>> Arr;
@@ -430,6 +452,42 @@ static void Smooth(FEntry& E, double Now)
 	E.PosedT = Now;
 }
 
+// Gear is published with the same seqlock as the actor block. Copy one stable snapshot; a direct read can tear a weapon path.
+static bool ReadGearLocked(const uint8* View, TMap<uint32, uint32>& Flags, TMap<uint32, FString>& Weapons)
+{
+	const volatile uint32* Seq = reinterpret_cast<const volatile uint32*>(View + 8);
+	for (int32 Try = 0; Try < 4; ++Try)
+	{
+		const uint32 S0 = *Seq;
+		if (S0 & 1u) continue;
+		std::atomic_thread_fence(std::memory_order_acquire);
+		SkyBridge::GearHeader GH;
+		FMemory::Memcpy(&GH, View, sizeof(GH));
+		if (GH.seq != S0) continue;
+		if (GH.magic != SkyBridge::kGearMagic) return false;
+		const int32 nG = (int32)FMath::Min<uint32>(GH.nActors, SkyBridge::kMaxActors);
+		TArray<SkyBridge::ActorGear> Copy;
+		Copy.SetNumUninitialized(nG);
+		if (nG > 0)
+			FMemory::Memcpy(Copy.GetData(), View + sizeof(SkyBridge::GearHeader), (SIZE_T)nG * sizeof(SkyBridge::ActorGear));
+		std::atomic_thread_fence(std::memory_order_acquire);
+		if (*Seq != S0) continue;
+		Flags.Reset();
+		Weapons.Reset();
+		for (int32 g = 0; g < nG; ++g)
+		{
+			const SkyBridge::ActorGear& AG = Copy[g];
+			Flags.Add(AG.id, AG.weaponFlags);
+			char Tmp[SkyBridge::kGearPathLen + 1];
+			FMemory::Memcpy(Tmp, AG.weapons[0], SkyBridge::kGearPathLen);
+			Tmp[SkyBridge::kGearPathLen] = 0;
+			Weapons.Add(AG.id, UTF8_TO_TCHAR(Tmp));
+		}
+		return true;
+	}
+	return false;
+}
+
 static const uint8* OpenView(HANDLE& H, const wchar_t* Name, SIZE_T Size)
 {
 	if (!H) H = OpenFileMappingW(FILE_MAP_READ, false, Name);
@@ -469,6 +527,7 @@ void USkyNpcRuntime::Update(UWorld* World, const float* CamSky)
 		for (int32 Try = 0; Try < 4 && !bOk; ++Try)
 		{
 			S0 = *SeqPtr; if (S0 & 1) continue;
+			std::atomic_thread_fence(std::memory_order_acquire);
 			const SkyBridge::ActorHeader* Hd = (const SkyBridge::ActorHeader*)I.ActorsView;
 			if (Hd->magic != SkyBridge::kActorsMagic) break;
 			nA = (int32)FMath::Min<uint32>(Hd->nActors, SkyBridge::kMaxActors);
@@ -476,6 +535,7 @@ void USkyNpcRuntime::Update(UWorld* World, const float* CamSky)
 			const SIZE_T Bytes = SkyBridge::kActorPosesOff + (SIZE_T)nA * ActorPoseSize;
 			I.Buf.SetNumUninitialized((int32)Bytes, EAllowShrinking::No);
 			FMemory::Memcpy(I.Buf.GetData(), I.ActorsView, Bytes);
+			std::atomic_thread_fence(std::memory_order_acquire);
 			bOk = (*SeqPtr == S0);
 		}
 		if (bOk)
@@ -499,18 +559,7 @@ void USkyNpcRuntime::Update(UWorld* World, const float* CamSky)
 				I.LastGear = Now;
 				if (!I.GearView) I.GearView = OpenView(I.GearMap, SkyBridge::kGearName, SkyBridge::kGearSize);
 				if (I.GearView)
-				{
-					const SkyBridge::GearHeader* GH = (const SkyBridge::GearHeader*)I.GearView;
-					const int32 nG = (int32)FMath::Min<uint32>(GH->nActors, SkyBridge::kMaxActors);
-					I.GearFlags.Reset(); I.GearWeapon.Reset();
-					for (int32 g = 0; g < nG; ++g)
-					{
-						const SkyBridge::ActorGear* AG = (const SkyBridge::ActorGear*)(I.GearView + sizeof(SkyBridge::GearHeader) + (SIZE_T)g * sizeof(SkyBridge::ActorGear));
-						I.GearFlags.Add(AG->id, AG->weaponFlags);
-						char Tmp[SkyBridge::kGearPathLen + 1]; FMemory::Memcpy(Tmp, AG->weapons[0], SkyBridge::kGearPathLen); Tmp[SkyBridge::kGearPathLen] = 0;
-						I.GearWeapon.Add(AG->id, UTF8_TO_TCHAR(Tmp));
-					}
-				}
+					ReadGearLocked(I.GearView, I.GearFlags, I.GearWeapon);
 			}
 
 			// choose actors: nearest first, up to CreatureSlots creatures before the townsfolk

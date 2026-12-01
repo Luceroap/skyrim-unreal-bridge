@@ -22,6 +22,32 @@ namespace
 	std::atomic<bool>  g_run{ true };
 	std::uint32_t      g_frame = 0;
 	std::uint8_t*      g_world = nullptr;   // live world stream mapping (see ScanWorld below)
+	HANDLE             g_packetHandle = nullptr;
+	HANDLE             g_worldHandle = nullptr;
+	HANDLE             g_actorsHandle = nullptr;
+	HANDLE             g_gearHandle = nullptr;
+	// One queued task per stream. If the game thread is inside a load, AddTask every 8 ms piles up and then runs as a burst.
+	std::atomic<bool>  g_qSample{ false };
+	std::atomic<bool>  g_qActors{ false };
+	std::atomic<bool>  g_qGear{ false };
+	std::atomic<bool>  g_qWorld{ false };
+	std::atomic<bool>  g_qDump{ false };
+
+	// seq is a plain uint32. Without a barrier the compiler may move the payload stores outside the odd/even pair,
+	// so a reader can observe an even seq and a mix of two frames.
+	void SeqBegin(std::uint32_t& seq)
+	{
+		volatile std::uint32_t* s = &seq;
+		*s = *s + 1;
+		std::atomic_thread_fence(std::memory_order_seq_cst);
+	}
+
+	void SeqEnd(std::uint32_t& seq)
+	{
+		std::atomic_thread_fence(std::memory_order_seq_cst);
+		volatile std::uint32_t* s = &seq;
+		*s = *s + 1;
+	}
 
 	void CopyStr(char* dst, std::size_t cap, const char* src)
 	{
@@ -63,7 +89,14 @@ namespace
 
 	void Stat(RE::PlayerCharacter* player, RE::ActorValue av, float out[2])
 	{
+		out[0] = out[1] = 0.f;
+		if (!player) {
+			return;
+		}
 		auto* o = player->AsActorValueOwner();
+		if (!o) {
+			return;
+		}
 		out[0] = o->GetActorValue(av);
 		out[1] = o->GetPermanentActorValue(av) + player->GetActorValueModifier(RE::ACTOR_VALUE_MODIFIER::kTemporary, av);
 	}
@@ -107,13 +140,13 @@ namespace
 			return;
 		}
 		if (!player || !cam || !player->Is3DLoaded()) {
-			p->seq++;
+			SeqBegin(p->seq);
 			p->uiFlags = UiFlags(player);
-			p->seq++;
+			SeqEnd(p->seq);
 			return;
 		}
 
-		p->seq++;  // odd: writing
+		SeqBegin(p->seq);  // odd: writing
 		p->frame = ++g_frame;
 		p->uiFlags = UiFlags(player);
 		Stat(player, RE::ActorValue::kHealth, p->health);
@@ -189,7 +222,7 @@ namespace
 			CopyStr(p->worldspaceName, sizeof p->worldspaceName, ws->GetName());
 		}
 
-		p->seq++;  // even: stable
+		SeqEnd(p->seq);  // even: stable
 	}
 
 	// Opt-in: if Data/SKSE/Plugins/SkyrimUnrealBridge.autoload exists, load the newest save from the main menu.
@@ -386,9 +419,16 @@ namespace
 			if (menuUp) {
 				AutoLoadLatestSave();
 			}
-			for (int i = 0; i < 90 && !(g_packet && g_packet->frame > 0); ++i) std::this_thread::sleep_for(std::chrono::seconds(1));
-			if (g_packet && g_packet->frame > 0) {
-				break;
+			for (int i = 0; i < 90; ++i) {
+				auto* pkt = reinterpret_cast<volatile SkyBridge::Packet*>(g_packet);
+				if (pkt && pkt->frame > 0) break;
+				std::this_thread::sleep_for(std::chrono::seconds(1));
+			}
+			{
+				auto* pkt = reinterpret_cast<volatile SkyBridge::Packet*>(g_packet);
+				if (pkt && pkt->frame > 0) {
+					break;
+				}
 			}
 		}
 	}
@@ -464,14 +504,16 @@ namespace
 		while (g_run.load()) {
 			static int tick = 0;
 			++tick;
-			tasks->AddTask([] { Sample(); });
-			if (tick % 4 == 0) {  // ~30 Hz: actor skeleton poses
-				tasks->AddTask([] { ScanActors(); });
+			if (!g_qSample.exchange(true)) {
+				tasks->AddTask([] { Sample(); g_qSample.store(false); });
 			}
-			if (tick % 125 == 60) {  // ~1 Hz: worn armor per actor
-				tasks->AddTask([] { ScanGear(); ApplySkyCommands(); });
+			if (tick % 4 == 0 && !g_qActors.exchange(true)) {  // ~30 Hz: actor skeleton poses
+				tasks->AddTask([] { ScanActors(); g_qActors.store(false); });
 			}
-			if (tick % 125 == 0) {  // ~every second: stream the live world (objects + lights) once the cell is stable
+			if (tick % 125 == 60 && !g_qGear.exchange(true)) {  // ~1 Hz: worn armor per actor
+				tasks->AddTask([] { ScanGear(); ApplySkyCommands(); g_qGear.store(false); });
+			}
+			if (tick % 125 == 0 && !g_qWorld.exchange(true)) {  // ~every second: stream the live world once the cell is stable
 				tasks->AddTask([] {
 					static int stableW = 0;
 					auto* pl = RE::PlayerCharacter::GetSingleton();
@@ -487,9 +529,10 @@ namespace
 					if (stableW >= 5) {
 						ScanWorld();
 					}
+					g_qWorld.store(false);
 				});
 			}
-			if (tick % 250 == 0) {  // ~every 2 s, and only once the world has been stable for a while
+			if (tick % 250 == 0 && !g_qDump.exchange(true)) {  // ~every 2 s, and only once the world has been stable for a while
 				tasks->AddTask([] {
 					static int stable = 0;
 					auto* pl = RE::PlayerCharacter::GetSingleton();
@@ -497,6 +540,7 @@ namespace
 					if (stable >= 10) {  // ~20 s of a loaded, attached cell
 						DumpRefs();
 					}
+					g_qDump.store(false);
 				});
 			}
 			std::this_thread::sleep_for(std::chrono::milliseconds(8));
@@ -737,7 +781,7 @@ namespace
 		CollectLightsGuarded(&s);
 
 		auto* h = reinterpret_cast<SkyBridge::WorldHeader*>(g_world);
-		h->seq++;  // odd: writing
+		SeqBegin(h->seq);  // odd: writing
 		std::memset(g_world + SkyBridge::kWorldModelsOff, 0, std::size_t(SkyBridge::kMaxModels) * SkyBridge::kModelLen);
 		for (std::size_t i = 0; i < s.models.size(); ++i) {
 			std::memcpy(g_world + SkyBridge::kWorldModelsOff + i * SkyBridge::kModelLen, s.models[i].c_str(), s.models[i].size());
@@ -748,7 +792,7 @@ namespace
 		h->nModels = static_cast<std::uint32_t>(s.models.size());
 		h->nLights = static_cast<std::uint32_t>(s.lights.size());
 		h->tick++;
-		h->seq++;  // even: stable
+		SeqEnd(h->seq);  // even: stable
 	}
 
 	// ---------------------------------------------------------------- actor pose stream (see BridgeShared.h)
@@ -777,18 +821,22 @@ namespace
 		const float m10 = m.entry[1][0], m11 = m.entry[1][1], m12 = m.entry[1][2];
 		const float m20 = m.entry[2][0], m21 = m.entry[2][1], m22 = m.entry[2][2];
 		const float tr = m00 + m11 + m22;
-		float x, y, z, w;
+		float x, y, z, w, s;
 		if (tr > 0.0f) {
-			const float s = std::sqrt(tr + 1.0f) * 2.0f;
+			s = std::sqrt(tr + 1.0f) * 2.0f;
+			if (!(s > 1.0e-8f)) { q[0] = q[1] = q[2] = 0.0f; q[3] = 1.0f; return; }
 			w = 0.25f * s; x = (m21 - m12) / s; y = (m02 - m20) / s; z = (m10 - m01) / s;
 		} else if (m00 > m11 && m00 > m22) {
-			const float s = std::sqrt(1.0f + m00 - m11 - m22) * 2.0f;
+			s = std::sqrt(1.0f + m00 - m11 - m22) * 2.0f;
+			if (!(s > 1.0e-8f)) { q[0] = q[1] = q[2] = 0.0f; q[3] = 1.0f; return; }
 			w = (m21 - m12) / s; x = 0.25f * s; y = (m01 + m10) / s; z = (m02 + m20) / s;
 		} else if (m11 > m22) {
-			const float s = std::sqrt(1.0f + m11 - m00 - m22) * 2.0f;
+			s = std::sqrt(1.0f + m11 - m00 - m22) * 2.0f;
+			if (!(s > 1.0e-8f)) { q[0] = q[1] = q[2] = 0.0f; q[3] = 1.0f; return; }
 			w = (m02 - m20) / s; x = (m01 + m10) / s; y = 0.25f * s; z = (m12 + m21) / s;
 		} else {
-			const float s = std::sqrt(1.0f + m22 - m00 - m11) * 2.0f;
+			s = std::sqrt(1.0f + m22 - m00 - m11) * 2.0f;
+			if (!(s > 1.0e-8f)) { q[0] = q[1] = q[2] = 0.0f; q[3] = 1.0f; return; }
 			w = (m10 - m01) / s; x = (m02 + m20) / s; y = (m12 + m21) / s; z = 0.25f * s;
 		}
 		q[0] = x; q[1] = y; q[2] = z; q[3] = w;
@@ -907,7 +955,7 @@ namespace
 			}
 		}
 		auto* h = reinterpret_cast<SkyBridge::ActorHeader*>(g_actors);
-		h->seq++;  // odd: writing
+		SeqBegin(h->seq);  // odd: writing
 		for (std::size_t i = 0; i < g_boneNames.size(); ++i) {
 			CopyStr(reinterpret_cast<char*>(g_actors + SkyBridge::kActorNamesOff + i * SkyBridge::kBoneNameLen), SkyBridge::kBoneNameLen, g_boneNames[i].c_str());
 		}
@@ -915,7 +963,7 @@ namespace
 		h->nBoneNames = static_cast<std::uint32_t>(g_boneNames.size());
 		h->nActors = n;
 		h->tick++;
-		h->seq++;  // even: stable
+		SeqEnd(h->seq);  // even: stable
 	}
 
 	// ---- worn gear (~1 Hz)
@@ -946,7 +994,7 @@ namespace
 						if (m.size() >= SkyBridge::kGearPathLen) continue;
 						std::string sw;
 						const auto& tm = arma->bipedModels[female ? 1 : 0];
-						for (std::uint32_t si = 0; tm.alternateTextures && si < tm.numAlternateTextures; ++si) {
+						for (std::uint32_t si = 0; tm.alternateTextures && si < tm.numAlternateTextures && si < 16; ++si) {
 							const auto& at = tm.alternateTextures[si];
 							const char* tp = at.textureSet ? at.textureSet->GetTexturePath(RE::BSTextureSet::Texture::kDiffuse) : nullptr;
 							if (at.name3D.c_str() && *at.name3D.c_str() && tp && *tp) {
@@ -1006,7 +1054,7 @@ namespace
 				if (m.size() < SkyBridge::kGearPathLen) {
 					std::string sw;                               // texture overrides on this addon (e.g. Whiterun vs Riften guard colours)
 					const auto& tm = arma->bipedModels[female ? 1 : 0];
-					for (std::uint32_t si = 0; tm.alternateTextures && si < tm.numAlternateTextures; ++si) {
+					for (std::uint32_t si = 0; tm.alternateTextures && si < tm.numAlternateTextures && si < 16; ++si) {
 						const auto& at = tm.alternateTextures[si];
 						const char* tp = at.textureSet ? at.textureSet->GetTexturePath(RE::BSTextureSet::Texture::kDiffuse) : nullptr;
 						if (at.name3D.c_str() && *at.name3D.c_str() && tp && *tp) {
@@ -1053,11 +1101,11 @@ namespace
 			}
 		}
 		auto* h = reinterpret_cast<SkyBridge::GearHeader*>(g_gear);
-		h->seq++;
+		SeqBegin(h->seq);
 		std::memcpy(g_gear + sizeof(SkyBridge::GearHeader), gear.data(), std::size_t(n) * sizeof(SkyBridge::ActorGear));
 		h->nActors = n;
 		h->tick++;
-		h->seq++;
+		SeqEnd(h->seq);
 	}
 
 	bool OpenGearMapping()
@@ -1068,8 +1116,10 @@ namespace
 		}
 		g_gear = static_cast<std::uint8_t*>(MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, SkyBridge::kGearSize));
 		if (!g_gear) {
+			CloseHandle(h);
 			return false;
 		}
+		g_gearHandle = h;
 		std::memset(g_gear, 0, SkyBridge::kGearSize);
 		auto* hd = reinterpret_cast<SkyBridge::GearHeader*>(g_gear);
 		hd->magic = SkyBridge::kGearMagic;
@@ -1085,8 +1135,10 @@ namespace
 		}
 		g_actors = static_cast<std::uint8_t*>(MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, SkyBridge::kActorsSize));
 		if (!g_actors) {
+			CloseHandle(h);
 			return false;
 		}
+		g_actorsHandle = h;
 		std::memset(g_actors, 0, SkyBridge::kActorsSize);
 		auto* hd = reinterpret_cast<SkyBridge::ActorHeader*>(g_actors);
 		hd->magic = SkyBridge::kActorsMagic;
@@ -1102,8 +1154,10 @@ namespace
 		}
 		g_world = static_cast<std::uint8_t*>(MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, SkyBridge::kWorldSize));
 		if (!g_world) {
+			CloseHandle(h);
 			return false;
 		}
+		g_worldHandle = h;
 		std::memset(g_world, 0, SkyBridge::kWorldSize);
 		auto* hd = reinterpret_cast<SkyBridge::WorldHeader*>(g_world);
 		hd->magic = SkyBridge::kWorldMagic;
@@ -1124,8 +1178,10 @@ namespace
 		g_packet = static_cast<SkyBridge::Packet*>(
 			MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(SkyBridge::Packet)));
 		if (!g_packet) {
+			CloseHandle(h);
 			return false;
 		}
+		g_packetHandle = h;
 		std::memset(g_packet, 0, sizeof(SkyBridge::Packet));
 		g_packet->magic = SkyBridge::kMagic;
 		g_packet->version = SkyBridge::kVersion;

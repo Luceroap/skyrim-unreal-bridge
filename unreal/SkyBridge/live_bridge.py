@@ -5,13 +5,15 @@ Reads the plugin's two shared-memory streams and mirrors Skyrim into the editor 
 Missing models are written to area2/requests.txt; tools/asset_service.py converts them and lists them in area2/ready.txt,
 and this script imports them on the fly. Start with:  UnrealEditor.exe SkyBridge.uproject -ExecutePythonScript=<this file>
 """
-import ctypes, ctypes.wintypes as wt, json, math, os, struct, sys, time
+import ctypes, json, math, os, struct, sys, time
 import unreal
 
-ROOT = r"C:\Users\Aidan\SkyrimUnrealBridge"
-sys.path.insert(0, os.path.join(ROOT, "unreal", "SkyBridge"))      # so `import ue_assets` works inside the editor
+_HERE = os.path.dirname(os.path.abspath(__file__))
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)                                          # so `import ue_assets` works inside the editor
+from sb_paths import ROOT, AREA
+import bridge_shm
 import atmosphere
-AREA = os.path.join(ROOT, "area2")
 U = 1.4287                                   # Skyrim units -> cm
 MAX_SPAWN_PER_TICK = 30
 WORLD_RADIUS = 14000.0                       # must match the plugin
@@ -28,16 +30,11 @@ MODELS_OFF = HDR; REFS_OFF = MODELS_OFF + MAX_MODELS * MODEL_LEN; LIGHTS_OFF = R
 WORLD_SIZE = LIGHTS_OFF + MAX_LIGHTS * LIGHT
 
 k32 = ctypes.windll.kernel32
-k32.OpenFileMappingW.restype = ctypes.c_void_p
-k32.MapViewOfFile.restype = ctypes.c_void_p
-k32.MapViewOfFile.argtypes = [ctypes.c_void_p, wt.DWORD, wt.DWORD, wt.DWORD, ctypes.c_size_t]
+bridge_shm.prepare(k32)
 
 
 def open_map(name):
-    h = k32.OpenFileMappingW(4, False, name)
-    if not h:
-        return None
-    return k32.MapViewOfFile(h, 4, 0, 0, 0)
+    return bridge_shm.map_view(k32, name)
 
 
 def log(msg):
@@ -539,8 +536,34 @@ class Live:
                 log("import failed for %s: %s" % (name, e))
 
     # ------------------------------------------------------------------ streams
+    def read_packet(self):
+        """Camera packet, or None when the mapping is missing or the writer is mid-update.
+
+        A single copy can mix two frames (position from one, rotation from the next) because
+        the plugin publishes with a seqlock. Retry, and do not apply a torn snapshot.
+        """
+        if not self.pkt:
+            now = time.time()
+            if now - getattr(self, "_map_t", 0.0) < 0.5:
+                return None
+            self._map_t = now
+            self.pkt = open_map("Local\\SkyrimUnrealBridge_v1")
+            if not self.pkt:
+                return None
+        data = bridge_shm.read_view(self.pkt, PKT_SIZE)
+        if not data:
+            return None
+        v = struct.unpack(PKT_FMT, data)
+        if v[0] != 0x42554B53:
+            return None
+        return v
+
     def read_world(self):
         if self.world is None:
+            now = time.time()
+            if now - getattr(self, "_world_map_t", 0.0) < 0.5:
+                return None
+            self._world_map_t = now
             self.world = open_map("Local\\SkyrimUnrealBridge_world_v1")
             if self.world is None: return None
         for _ in range(4):
@@ -553,6 +576,9 @@ class Live:
 
     def apply_world(self, data, hdr):
         _, _, _, tick, nref, nmod, nlight, _ = hdr
+        nref = min(int(nref), MAX_REFS)
+        nmod = min(int(nmod), MAX_MODELS)
+        nlight = min(int(nlight), MAX_LIGHTS)
         models = []
         for i in range(nmod):
             b = data[MODELS_OFF + i * MODEL_LEN: MODELS_OFF + (i + 1) * MODEL_LEN]
@@ -568,6 +594,8 @@ class Live:
             seen.add(rid)
             cur = self.actors.get(rid)
             if cur is None:
+                if mi >= nmod:
+                    continue                                          # torn or corrupt model index: do not kill the tick
                 if rid not in queued and " " not in models[mi]:       # asset names cannot contain spaces
                     self.spawn_queue.append((rid, models[mi], pos, rot, scale))
                     queued.add(rid)
@@ -1063,16 +1091,26 @@ class Live:
             self._sweep_t = now0
             atmosphere.sweep_captures(self)
         if "notick" in flags: return
-        shot = r"C:\Users\Aidan\SkyrimUnrealBridge\area2\shot_request.txt"
-        if os.path.exists(shot):
+        # Stat of the debug files every editor frame showed up in profiles. 4 Hz is enough for a human dropping a file in.
+        if now0 - getattr(self, "_hook_t", 0.0) >= 0.25:
+            self._hook_t = now0
+            shot = os.path.join(AREA, "shot_request.txt")
+            req = os.path.join(AREA, "exec_request.py")
+            self._shot_pending = os.path.exists(shot)
+            self._exec_pending = os.path.exists(req)
+            self._shot_path = shot
+            self._exec_path = req
+        if getattr(self, "_shot_pending", False):
+            self._shot_pending = False
             try:
-                os.remove(shot)
-                unreal.AutomationLibrary.take_high_res_screenshot(1600, 900, r"C:\Users\Aidan\SkyrimUnrealBridge\shot_ue.png")
+                os.remove(self._shot_path)
+                unreal.AutomationLibrary.take_high_res_screenshot(1600, 900, os.path.join(ROOT, "shot_ue.png"))
                 log("screenshot requested")
             except Exception as e:
                 log("screenshot failed: %s" % e)
-        req = os.path.join(AREA, "exec_request.py")
-        if os.path.exists(req):                                           # debug hook: run a script inside the editor
+        req = getattr(self, "_exec_path", os.path.join(AREA, "exec_request.py"))
+        if getattr(self, "_exec_pending", False):                          # debug hook: run a script inside the editor
+            self._exec_pending = False
             import io, traceback, contextlib
             src = open(req).read(); os.remove(req)
             buf = io.StringIO()
@@ -1084,30 +1122,27 @@ class Live:
             with open(os.path.join(AREA, "exec_out.txt"), "w") as f:
                 f.write(buf.getvalue())
         try:
-            if self.pkt is None:
-                self.pkt = open_map("Local\\SkyrimUnrealBridge_v1")
-            if self.pkt and "nocam" not in flags:
-                v = struct.unpack(PKT_FMT, ctypes.string_at(self.pkt, PKT_SIZE))
-                if v[0] == 0x42554B53 and v[3] > 0:
-                    camp, rot = v[10:13], v[13:22]
-                    self.cam_sky = camp
-                    self.ws_name = v[29].split(b"\0")[0].decode("latin1")
-                    fwd = V(rot[4], rot[1], rot[7]); up = V(rot[5], rot[2], rot[8])     # col1 / col2, X<->Y swapped
-                    cam = sky_to_ue_pos(camp)
-                    self.ues.set_level_viewport_camera_info(cam, unreal.MathLibrary.make_rot_from_xz(fwd, up))
-                    weather = v[27].split(b"\0")[0].decode("latin1")
-                    self.set_interior(not v[29].split(b"\0")[0])                  # no worldspace = interior cell
-                    ovr = getattr(self, "_sky_override", None)           # (hour, weather name): preview via the exec hook
-                    if ovr:
-                        self.update_sky(ovr[0], ovr[1], cam, None)
-                    else:
-                        self.update_sky(v[23], weather, cam, v if v[1] >= 2 else None)
-                    atmosphere.flicker(self, cam, now0)
-                    if v[22] > 1:
-                        fov = round(v[22], 1)                              # Skyrim's FOV is horizontal, like UE's
-                        if fov != self.fov_set:
-                            self.les.set_level_viewport_fov(fov, self.les.get_active_viewport_config_key())
-                            self.fov_set = fov
+            v = self.read_packet() if "nocam" not in flags else None
+            if v and v[3] > 0:
+                camp, rot = v[10:13], v[13:22]
+                self.cam_sky = camp
+                self.ws_name = v[29].split(b"\0")[0].decode("latin1")
+                fwd = V(rot[4], rot[1], rot[7]); up = V(rot[5], rot[2], rot[8])     # col1 / col2, X<->Y swapped
+                cam = sky_to_ue_pos(camp)
+                self.ues.set_level_viewport_camera_info(cam, unreal.MathLibrary.make_rot_from_xz(fwd, up))
+                weather = v[27].split(b"\0")[0].decode("latin1")
+                self.set_interior(not v[29].split(b"\0")[0])                  # no worldspace = interior cell
+                ovr = getattr(self, "_sky_override", None)           # (hour, weather name): preview via the exec hook
+                if ovr:
+                    self.update_sky(ovr[0], ovr[1], cam, None)
+                else:
+                    self.update_sky(v[23], weather, cam, v if v[1] >= 2 else None)
+                atmosphere.flicker(self, cam, now0)
+                if v[22] > 1:
+                    fov = round(v[22], 1)                              # Skyrim's FOV is horizontal, like UE's
+                    if fov != self.fov_set:
+                        self.les.set_level_viewport_fov(fov, self.les.get_active_viewport_config_key())
+                        self.fov_set = fov
             now = time.time()
             if now - self.t_ready > 1.0:
                 self.t_ready = now
@@ -1159,6 +1194,9 @@ _handle = None
 
 def start():
     global _live, _handle
+    if _handle is not None:
+        log("already running")
+        return
     unreal.EditorLoadingAndSavingUtils.new_blank_map(False)
     _live = Live()
     _handle = unreal.register_slate_post_tick_callback(_live.tick)
