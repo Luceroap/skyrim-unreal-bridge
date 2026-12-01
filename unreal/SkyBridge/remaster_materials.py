@@ -16,8 +16,7 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 import npc_material_types as nmt
-
-AREA = r"C:\Users\Aidan\SkyrimUnrealBridge\area2"
+from sb_paths import AREA
 DEST = "/Game/Area2Tex"
 at = unreal.AssetToolsHelpers.get_asset_tools()
 mel = unreal.MaterialEditingLibrary

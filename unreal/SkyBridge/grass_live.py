@@ -10,7 +10,7 @@ clear(live) removes everything. State lives on the Live instance (live._grass), 
 import ctypes, json, math, os, time
 import unreal
 
-AREA = r"C:\Users\Aidan\SkyrimUnrealBridge\area2"
+from sb_paths import AREA
 GRASS = os.path.join(AREA, "grass")
 U = 1.4287
 RADIUS = 5600.0                 # Skyrim units (~80 m)

@@ -1,8 +1,9 @@
 """One-click demo: asset converter + Skyrim (if not running) + Unreal editor with the live script."""
 import subprocess, sys, os, re, time
+import bridge_config
 
-ROOT = r"C:\Users\Aidan\SkyrimUnrealBridge"
-UE = r"D:\UE_5.8\Engine\Binaries\Win64\UnrealEditor.exe"
+ROOT = bridge_config.ROOT
+UE = bridge_config.UE
 PROJ = os.path.join(ROOT, "unreal", "SkyBridge")
 DETACH = 0x00000008 | 0x00000200 | 0x08000000  # DETACHED_PROCESS | NEW_PROCESS_GROUP | NO_WINDOW
 

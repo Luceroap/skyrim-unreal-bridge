@@ -3,8 +3,11 @@ model it does not have. This service converts them (game archives/loose files ->
 names in area2/ready.txt, which the editor then imports. Run:  python tools\\asset_service.py   (leave it running)"""
 import glob, json, os, subprocess, sys, time
 
-ROOT = r"C:\Users\Aidan\SkyrimUnrealBridge"
-DATA = r"D:\SteamLibrary\steamapps\common\Skyrim Special Edition\Data"
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import bridge_config
+
+ROOT = bridge_config.ROOT
+DATA = os.path.join(bridge_config.GAME, "Data")
 AREA = os.path.join(ROOT, "area2")
 T = os.path.join(ROOT, "tools")
 PY = sys.executable

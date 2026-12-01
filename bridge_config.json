@@ -1,0 +1,10 @@
+{
+  "root": "",
+  "skyrim": "D:\\SteamLibrary\\steamapps\\common\\Skyrim Special Edition",
+  "unreal_engine": "D:\\UE_5.8",
+  "unreal_editor": "D:\\UE_5.8\\Engine\\Binaries\\Win64\\UnrealEditor.exe",
+  "python": "",
+  "backups": "C:\\Users\\Aidan\\SkyrimBackups",
+  "documents": "C:\\Users\\Aidan\\OneDrive\\Documents\\My Games\\Skyrim Special Edition",
+  "notes": "Empty root/python means the repo directory and the current interpreter. Environment variables SKYBRIDGE_ROOT, SKYBRIDGE_SKYRIM, SKYBRIDGE_UE, SKYBRIDGE_UE_EDITOR, SKYBRIDGE_PYTHON, SKYBRIDGE_BACKUPS, SKYBRIDGE_DOCUMENTS override this file."
+}

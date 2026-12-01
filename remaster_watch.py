@@ -4,10 +4,13 @@
 - Draws a Skyrim-style HUD above Unreal (compass, health/magicka/stamina, crosshair) from the plugin's packet (version 2),
   plus the activation prompt ("E Talk / Aela the Huntress") from packet version 3.
 Exits when Skyrim or the editor closes."""
-import ctypes, ctypes.wintypes as wt, math, struct, sys, time
+import ctypes, ctypes.wintypes as wt, math, os, struct, sys, time
 from PIL import Image, ImageDraw, ImageFont
 
-sys.path.insert(0, r"C:\Users\Aidan\SkyrimUnrealBridge")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import bridge_config
+import bridge_shm
+sys.path.insert(0, bridge_config.ROOT)
 from start_bridge import find_window, running
 
 user32, kernel32, gdi32 = ctypes.windll.user32, ctypes.windll.kernel32, ctypes.windll.gdi32
@@ -47,19 +50,24 @@ class Packet:
 
     def read(self):
         if not self.p:
-            h = kernel32.OpenFileMappingW(4, False, "Local\\SkyrimUnrealBridge_v1")
-            if not h:
+            self.p = bridge_shm.map_view(kernel32, "Local\\SkyrimUnrealBridge_v1")
+            if not self.p:
                 return None
-            self.p = kernel32.MapViewOfFile(h, 4, 0, 0, 0)
-        for _ in range(4):
-            raw = ctypes.string_at(self.p, PKT_SIZE)
-            v = struct.unpack(PKT_FMT, raw)
-            if v[1] >= 3:
-                v = struct.unpack(PKT_FMT_V3, ctypes.string_at(self.p, PKT_SIZE_V3))
-            if v[2] % 2 == 0:
-                return v
-            time.sleep(0.001)
-        return v
+        # One seqlock snapshot of the v3 packet. A v2-sized mapping raises instead of being treated as stable.
+        try:
+            data = bridge_shm.read_view(self.p, PKT_SIZE_V3)
+            if data:
+                v = struct.unpack(PKT_FMT_V3, data)
+                if v[0] != 0x42554B53:
+                    return None
+                return v if v[1] >= 3 else struct.unpack(PKT_FMT, data[:PKT_SIZE])
+        except (OSError, ValueError):
+            data = None
+        data = bridge_shm.read_view(self.p, PKT_SIZE)
+        if not data:
+            return None
+        v = struct.unpack(PKT_FMT, data)
+        return v if v[0] == 0x42554B53 else None
 
 
 WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM)

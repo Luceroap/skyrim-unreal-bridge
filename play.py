@@ -4,12 +4,13 @@
 Order: clean up stale helpers -> start Skyrim (autoloads your latest save) AND the Unreal editor at the same time ->
 wait until both are live -> set clear morning (unless --keep-weather) -> put Unreal over Skyrim -> give Skyrim the keyboard focus."""
 import ctypes, ctypes.wintypes as wt, glob, os, re, struct, subprocess, sys, time
+import bridge_config
 
-ROOT = os.path.dirname(os.path.abspath(__file__))
-UE = r"D:\UE_5.8\Engine\Binaries\Win64\UnrealEditor.exe"
+ROOT = bridge_config.ROOT
+UE = bridge_config.UE
 PROJ = os.path.join(ROOT, "unreal", "SkyBridge")
 LOGS = os.path.join(PROJ, "Saved", "Logs")
-PLUGINS = r"D:\SteamLibrary\steamapps\common\Skyrim Special Edition\Data\SKSE\Plugins"
+PLUGINS = os.path.join(bridge_config.GAME, "Data", "SKSE", "Plugins")
 PY = sys.executable
 DETACH = 0x00000008 | 0x00000200 | 0x01000000        # DETACHED_PROCESS | NEW_PROCESS_GROUP | BREAKAWAY_FROM_JOB: survives this window closing
 t0 = time.time()

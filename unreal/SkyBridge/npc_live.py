@@ -7,10 +7,14 @@ actor's own placement is the streamed root node 'NPC'. In the rest pose (skeleto
   Rl = Rroot^T R_i,  pl = Rroot^T (p_i - p_root),  Rd = Rl R0_i^T,  td = pl - Rd p0_i
 then in imported space the bone's component-space pose is  rot = (F Rd F) * RB0_i,  loc = (F Rd F) * tB0_i + k F td,  where (RB0_i, tB0_i)
 is the bone's reference pose read from the imported mesh."""
-import ctypes, glob, json, math, os, re, shutil, struct, time
+import ctypes, glob, json, math, os, re, shutil, struct, sys, time
 import unreal
 
-AREA = r"C:\Users\Aidan\SkyrimUnrealBridge\area2"
+_HERE = os.path.dirname(os.path.abspath(__file__))
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+from sb_paths import AREA
+import bridge_shm
 EXPORT = os.path.join(AREA, "npc", "export")
 U = 1.4287
 MAX_NPCS = 12
@@ -21,9 +25,7 @@ UPDATE_HZ = 60.0                     # stream polls; the stream itself is ~30 Hz
 FLIP = (1.0, -1.0, 1.0)
 
 k32 = ctypes.windll.kernel32
-k32.OpenFileMappingW.restype = ctypes.c_void_p
-k32.MapViewOfFile.restype = ctypes.c_void_p
-k32.MapViewOfFile.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_size_t]
+bridge_shm.prepare(k32)
 
 MAXB, NAMELEN, MAXBONES = 512, 40, 320
 APOSE = 180 + MAXBONES * 32
@@ -103,12 +105,19 @@ def qnlerp(a, b, t):
 
 # ---------------------------------------------------------------- stream
 def stream_seq():
-    if _state["map"] is None:
-        h = k32.OpenFileMappingW(4, False, "Local\\SkyrimUnrealBridge_actors_v1")
-        if not h:
+    if not _state.get("map"):
+        now = time.time()
+        if now - _state.get("map_t", 0.0) < 0.5:
             return None
-        _state["map"] = k32.MapViewOfFile(h, 4, 0, 0, 0)
-    return struct.unpack_from("<I", ctypes.string_at(_state["map"] + 8, 4))[0]
+        _state["map_t"] = now
+        view = bridge_shm.map_view(k32, "Local\\SkyrimUnrealBridge_actors_v1")
+        if not view:
+            return None
+        _state["map"] = view
+    try:
+        return struct.unpack_from("<I", ctypes.string_at(_state["map"] + 8, 4))[0]
+    except (OSError, ValueError):
+        return None
 
 
 BONE = struct.Struct("<Hh3f4f")
@@ -134,15 +143,18 @@ def read_actors(cam=None, radius=None, lazy=False):
         if s0 & 1:
             continue
         hdr = struct.unpack("<8I", ctypes.string_at(p, 32))
+        if hdr[0] != 0x52544341:
+            continue
         nA = min(hdr[4], 96)
+        nNames = min(hdr[5], MAXB)
         buf = ctypes.string_at(p, POSES_OFF + nA * APOSE)
         s1, = struct.unpack_from("<I", ctypes.string_at(p + 8, 4))
         if s0 != s1:
             continue
-        table = buf[32:32 + hdr[5] * NAMELEN]
+        table = buf[32:32 + nNames * NAMELEN]
         if _state.get("name_table") != table:
             _state["name_table"] = table
-            _state["names"] = [table[i * NAMELEN:(i + 1) * NAMELEN].split(b"\0")[0].decode("latin1") for i in range(hdr[5])]
+            _state["names"] = [table[i * NAMELEN:(i + 1) * NAMELEN].split(b"\0")[0].decode("latin1") for i in range(nNames)]
         names = _state["names"]
         actors = []
         for i in range(nA):
@@ -707,14 +719,15 @@ def read_gear():
     if now - _gear["last"] < 1.0:
         return _gear["data"]
     _gear["last"] = now
-    if _gear["map"] is None:
-        h = k32.OpenFileMappingW(4, False, "Local\\SkyrimUnrealBridge_gear_v1")
-        if not h:
+    if not _gear.get("map"):
+        view = bridge_shm.map_view(k32, "Local\\SkyrimUnrealBridge_gear_v1")
+        if not view:
             return _gear["data"]
-        _gear["map"] = k32.MapViewOfFile(h, 4, 0, 0, 0)
-    p = _gear["map"]
-    n = min(struct.unpack("<5I", ctypes.string_at(p, 20))[4], 96)
-    buf = ctypes.string_at(p, 32 + n * GEAR_SZ)
+        _gear["map"] = view
+    buf = bridge_shm.read_view(_gear["map"], 32 + 96 * GEAR_SZ)
+    if not buf or struct.unpack_from("<I", buf, 0)[0] != 0x52414547:
+        return _gear["data"]
+    n = min(struct.unpack_from("<5I", buf, 0)[4], 96)
     d = {}
     for i in range(n):
         o = 32 + i * GEAR_SZ
@@ -798,7 +811,12 @@ def _has_fbx(base):
 
 
 def _read_and_spawn(live, lb, now):
-    v = struct.unpack(lb.PKT_FMT, ctypes.string_at(live.pkt, lb.PKT_SIZE))
+    raw = bridge_shm.read_view(live.pkt, lb.PKT_SIZE)
+    if not raw:
+        return
+    v = struct.unpack(lb.PKT_FMT, raw)
+    if v[0] != 0x42554B53:
+        return
     cam = v[10:13]
     actors = read_actors(lazy=True)
     if actors is None:

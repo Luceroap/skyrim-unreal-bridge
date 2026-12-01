@@ -21,6 +21,7 @@
 #include "Windows/AllowWindowsPlatformTypes.h"
 #include <windows.h>
 #include "Windows/HideWindowsPlatformTypes.h"
+#include <atomic>
 #include "../../../../shared/BridgeShared.h"
 
 ASkyrimCameraActor::ASkyrimCameraActor()
@@ -80,9 +81,11 @@ bool ASkyrimCameraActor::ReadWorld(TArray<SkyBridge::WRef>& OutRefs, TArray<FStr
 	{
 		const uint32 S0 = Header->seq;
 		if (S0 & 1u) continue;
+		std::atomic_thread_fence(std::memory_order_acquire);
 		FMemory::Memcpy(&H, (const void*)WorldView, sizeof(H));
-		if (H.magic != SkyBridge::kWorldMagic || H.seq != S0 || H.nRefs > SkyBridge::kMaxRefs ||
-			H.nModels > SkyBridge::kMaxModels || H.nLights > SkyBridge::kMaxLights) return false;
+		if (H.seq != S0) continue;
+		if (H.nRefs > SkyBridge::kMaxRefs || H.nModels > SkyBridge::kMaxModels || H.nLights > SkyBridge::kMaxLights) continue;
+		if (H.magic != SkyBridge::kWorldMagic) return false;
 		Models.SetNum(H.nModels);
 		for (uint32 i = 0; i < H.nModels; ++i)
 		{
@@ -93,6 +96,7 @@ bool ASkyrimCameraActor::ReadWorld(TArray<SkyBridge::WRef>& OutRefs, TArray<FStr
 		FMemory::Memcpy(Refs.GetData(), reinterpret_cast<const uint8*>(WorldView) + SkyBridge::kWorldRefsOff, size_t(H.nRefs) * sizeof(SkyBridge::WRef));
 		Lights.SetNumUninitialized(H.nLights);
 		FMemory::Memcpy(Lights.GetData(), reinterpret_cast<const uint8*>(WorldView) + SkyBridge::kWorldLightsOff, size_t(H.nLights) * sizeof(SkyBridge::WLight));
+		std::atomic_thread_fence(std::memory_order_acquire);
 		if (S0 == Header->seq)
 		{
 			if (H.tick == LastWorldTick) return false;
@@ -408,14 +412,18 @@ void ASkyrimCameraActor::Tick(float Dt)
 		if (MapHandle) View = MapViewOfFile((HANDLE)MapHandle, FILE_MAP_READ, 0, 0, sizeof(SkyBridge::Packet));
 		if (!View) { Status = TEXT("waiting for Skyrim"); return; }
 	}
-	SkyBridge::Packet P;
-	for (int Try = 0; Try < 4; ++Try)  // seqlock read
+	SkyBridge::Packet P{};
+	bool bStable = false;
+	for (int Try = 0; Try < 4; ++Try)  // seqlock read; a failed retry must not keep a torn or uninitialized packet
 	{
 		const uint32 S0 = ((volatile SkyBridge::Packet*)View)->seq;
+		if (S0 & 1u) continue;
+		std::atomic_thread_fence(std::memory_order_acquire);
 		FMemory::Memcpy(&P, View, sizeof(P));
-		if (!(S0 & 1) && S0 == ((volatile SkyBridge::Packet*)View)->seq) break;
+		std::atomic_thread_fence(std::memory_order_acquire);
+		if (S0 == ((volatile SkyBridge::Packet*)View)->seq) { bStable = true; break; }
 	}
-	if (P.magic != SkyBridge::kMagic || P.frame == 0) { Status = TEXT("connected, no data yet"); return; }
+	if (!bStable || P.magic != SkyBridge::kMagic || P.frame == 0) { Status = TEXT("connected, no data yet"); return; }
 
 	// Skyrim (right-handed: X east, Y north, Z up) -> UE (left-handed: X fwd, Y right, Z up): swap X and Y.
 	auto Conv = [](float X, float Y, float Z) { return FVector(Y, X, Z); };

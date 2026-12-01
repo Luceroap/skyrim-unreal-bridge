@@ -5,7 +5,7 @@ Also importable: apply_flow(actor) is used by live_bridge when it spawns the wat
 import os
 import unreal
 
-AREA = r"C:\Users\Aidan\SkyrimUnrealBridge\area2"
+from sb_paths import AREA
 mel = unreal.MaterialEditingLibrary
 eal = unreal.EditorAssetLibrary
 MP = unreal.MaterialProperty

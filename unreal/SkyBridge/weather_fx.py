@@ -354,11 +354,18 @@ def _show(name, on):
 
 
 def _packet(live):
+    reader = getattr(live, "read_packet", None)
+    if reader is not None:
+        v = reader()
+        return v if v and v[1] >= 2 else None
     mod = sys.modules.get(type(live).__module__)
     if not getattr(live, "pkt", None) or mod is None:
         return None
-    import ctypes
-    v = struct.unpack(mod.PKT_FMT, ctypes.string_at(live.pkt, mod.PKT_SIZE))
+    import bridge_shm
+    raw = bridge_shm.read_view(live.pkt, mod.PKT_SIZE)
+    if not raw:
+        return None
+    v = struct.unpack(mod.PKT_FMT, raw)
     return v if v[0] == 0x42554B53 and v[1] >= 2 else None
 
 

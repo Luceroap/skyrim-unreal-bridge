@@ -13,7 +13,7 @@ from disk again when needed. Status: area2/memory_status.json; log lines start w
 import ctypes, json, os, time
 import unreal
 
-AREA = r"C:\Users\Aidan\SkyrimUnrealBridge\area2"
+from sb_paths import AREA
 LEVEL_FREE_GB = (8.0, 4.0, 2.0)
 POOL_MB = (3000, 2400, 1800, 1200)
 MIP_BIAS = (0.0, 0.0, 0.5, 1.0)
