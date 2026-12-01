@@ -14,7 +14,7 @@ for x in d:
     if x["disabled"]: r = "disabled in game data"
     elif x["parent"]: r = "enable-parented (quest/state)"
     elif fx(m): r = "effect"
-    elif "marker" in m and not any(k in m for k in live.REAL_MARKERS): r = "invisible marker"
+    elif live.is_helper_marker(m): r = "invisible marker"
     elif x["type"] in live.LOOSE_ITEMS: r = "loose item (stream only)"
     elif any(live.near(p, x["pos"]) for p in pos_by_model.get(m, [])): r = "moved by mod (stream has it)"
     elif not unreal.EditorAssetLibrary.does_asset_exist("/Game/Area2/" + x["model"]): r = "NO MESH"

@@ -19,6 +19,7 @@ import json, math, os, struct, sys, zlib
 from collections import Counter, defaultdict
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from distant_world import subs, MODEL_TYPES
+from marker_filter import is_helper_marker
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DATA = r"D:\SteamLibrary\steamapps\common\Skyrim Special Edition\Data"
@@ -34,17 +35,16 @@ FAR = ("architecture/", "dungeons/", "landscape/trees/", "landscape/treessnow/",
        "landscape/rocks/rockpilel", "landscape/tundra/", "landscape/waterfalls/", "dlc01/landscape/trees",
        "dlc02/landscape/trees", "dlc01/architecture", "dlc02/architecture", "dlc01/dungeons", "dlc02/dungeons")
 LOOSE_ITEMS = {"ALCH", "BOOK", "INGR", "MISC", "WEAP", "ARMO", "KEYM", "SLGM", "AMMO", "SCRL"}
-REAL_MARKERS = ("forge", "tanningrack", "smelter", "grindstone", "anvil", "workbench", "enchant", "alchemy",
-                "cookingpot", "cookingspit")
 
 
 def keep(m, typ):
-    """Same rules as Live.city_keep: loose items, effects and editor markers stay with the live stream."""
-    if typ in LOOSE_ITEMS or " " in m or not m.endswith(".nif"):
+    """Same rules as Live.city_keep: loose items, effects and editor markers stay with the live stream.
+    Space in the nif path is fine: asset() turns it into an underscore, matching live_bridge.asset_name."""
+    if typ in LOOSE_ITEMS or not m.endswith(".nif"):
         return False
-    if m.startswith(("effects/", "fx", "markers/")) or "/fx" in m or "lod" in m.rsplit("/", 1)[-1]:
+    if m.startswith(("effects/", "fx")) or "/fx" in m or "lod" in m.rsplit("/", 1)[-1]:
         return False
-    return "marker" not in m or any(k in m for k in REAL_MARKERS)
+    return not is_helper_marker(m)
 
 
 def kind(m):
@@ -165,7 +165,7 @@ def main():
         m = model_of.get(r.get("base"))
         if not m or not keep(m, typ.get(r["base"])):
             continue
-        name = m[:-4].replace("/", "_")
+        name = m[:-4].replace("/", "_").replace(" ", "_")
         if name not in mindex:
             mindex[name] = len(models); models.append([name, m])
         item = [fid, mindex[name], round(d[0], 1), round(d[1], 1), round(d[2], 1),

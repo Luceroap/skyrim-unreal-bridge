@@ -11,6 +11,8 @@ Usage: python tools/distant_world.py [--stats]
        python tools/distant_world.py --dungeons   (every other interior cell of the official masters, see dump_dungeons)"""
 import json, math, os, struct, sys, zlib
 from collections import Counter
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from marker_filter import is_helper_marker
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DATA = r"D:\SteamLibrary\steamapps\common\Skyrim Special Edition\Data"
@@ -280,8 +282,6 @@ def dump_interiors(prefix):
 
 
 LOOSE_ITEMS = {"ALCH", "BOOK", "INGR", "MISC", "WEAP", "ARMO", "KEYM", "SLGM", "AMMO", "SCRL"}
-REAL_MARKERS = ("forge", "tanningrack", "smelter", "grindstone", "anvil", "workbench", "enchant", "alchemy",
-                "cookingpot", "cookingspit")
 
 
 def drawn(it):
@@ -291,7 +291,7 @@ def drawn(it):
         return False
     if m.startswith(("effects/", "fx")) or "/fx" in m:
         return False
-    return "marker" not in m or any(k in m for k in REAL_MARKERS)
+    return not is_helper_marker(m)
 
 
 def dump_dungeons(refs_per_file=30000):

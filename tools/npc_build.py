@@ -92,9 +92,24 @@ texs = sorted({s["texture"].lower() if s["texture"].lower().startswith("textures
                for s in shapes if s["texture"]})
 texs.append("textures\\actors\\character\\facegendata\\facetint\\skyrim.esm\\%s.dds" % face_id)   # skyrim.esm folder; other plugins keep their own
 mtl_dir = os.path.join(NPC, "obj"); os.makedirs(mtl_dir, exist_ok=True)
-with open(os.path.join(mtl_dir, "npc_%s.mtl" % fid), "w") as m:
+mtl_path = os.path.join(mtl_dir, "npc_%s.mtl" % fid)
+with open(mtl_path, "w") as m:
     for t in texs:
         m.write("newmtl %s\n# skyrim diffuse: %s\n" % (t.replace("\\", "_").replace(".", "_"), t))
+# Hair/brow cards are grey in the texture. The face NIF stores the NPC's hair colour on shader type 6;
+# npc_live multiplies the material by it (tools/npc_hair_tint.py).
+try:
+    sys.path.insert(0, T)
+    import npc_hair_tint
+    face_abs = os.path.join(base, *face_nif.replace("/", "\\").split("\\"))
+    tint_map = npc_hair_tint.tints(face_abs)
+    if tint_map:
+        npc_hair_tint.record(os.path.join(NPC, "hair_tint.json"), fid, tint_map)
+        if face_id != fid:
+            npc_hair_tint.record(os.path.join(NPC, "hair_tint.json"), face_id, tint_map)
+        print("hair tint materials:", npc_hair_tint.annotate_mtl(mtl_path, tint_map))
+except Exception as e:
+    print("hair tint skipped:", e)
 print(run(os.path.join(T, "textures.py"), DATA, NPC).stdout[-400:])
 run(os.path.join(T, "textures_pbr.py"), DATA, NPC)
 

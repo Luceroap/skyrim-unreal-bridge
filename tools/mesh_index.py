@@ -1,21 +1,26 @@
 """Index of every mesh in the game (BSAs + loose files): asset name -> nif path, so a model name can be turned back into its file even when
 area2/models.json (rewritten by every editor session) no longer has it.   python tools/mesh_index.py   -> area2/mesh_index.json
-Asset name rule (same as live_bridge.asset_name): lower-case path under meshes/, '/' -> '_', '.nif' dropped."""
+Asset name rule (same as live_bridge.asset_name): lower-case path under meshes/, '/' and spaces -> '_', '.nif' dropped."""
 import glob, json, os, sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from bsa import Bsa
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DATA = r"D:\SteamLibrary\steamapps\common\Skyrim Special Edition\Data"
 OUT = os.path.join(ROOT, "area2", "mesh_index.json")
 
 
-def key(rel):                       # rel: 'clutter/banners/x.nif'
-    return rel[:-4].replace("/", "_").lower()
+def key(rel):                       # rel: 'clutter/dining set/x.nif' -> clutter_dining_set_x
+    rel = rel.replace("\\", "/").lower()
+    if rel.startswith("meshes/"):
+        rel = rel[7:]
+    if rel.endswith(".nif"):
+        rel = rel[:-4]
+    return rel.replace("/", "_").replace(" ", "_")
 
 
 def build():
+    from bsa import Bsa
     idx = {}
     for p in sorted(glob.glob(os.path.join(DATA, "*.bsa"))):             # vanilla first, mod archives later (they override the same path anyway)
         try:

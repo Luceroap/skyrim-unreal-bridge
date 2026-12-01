@@ -7,7 +7,7 @@ actor's own placement is the streamed root node 'NPC'. In the rest pose (skeleto
   Rl = Rroot^T R_i,  pl = Rroot^T (p_i - p_root),  Rd = Rl R0_i^T,  td = pl - Rd p0_i
 then in imported space the bone's component-space pose is  rot = (F Rd F) * RB0_i,  loc = (F Rd F) * tB0_i + k F td,  where (RB0_i, tB0_i)
 is the bone's reference pose read from the imported mesh."""
-import ctypes, glob, json, math, os, re, shutil, struct, time
+import ctypes, glob, json, math, os, re, shutil, struct, sys, time
 import unreal
 
 AREA = r"C:\Users\Aidan\SkyrimUnrealBridge\area2"
@@ -213,33 +213,16 @@ def _alias(slot):
 
 
 def _hair_tint(key, slot):
-    """Linear hair colour for this mesh's slot (tools/npc_hair_tint.py), via the slot's Skyrim texture path in npc_<key>.mtl."""
-    p = os.path.join(AREA, "npc", "hair_tint.json")
+    """Linear hair colour for this mesh's slot. tools/npc_build.py writes it from the face NIF
+    (BSLightingShaderProperty shader type 6, Hair Tint Color) onto npc_<key>.mtl and hair_tint.json."""
     try:
-        mt = os.path.getmtime(p)
-        if _state.get("tint_mt") != mt:
-            _state["tint"], _state["tint_mt"] = json.load(open(p)), mt
+        tools = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "tools"))
+        if tools not in sys.path:
+            sys.path.insert(0, tools)
+        import npc_hair_tint
+        return npc_hair_tint.tint_for_slot(slot, key, AREA)
     except Exception:
         return None
-    faces = _state["tint"].get(key)
-    if not faces:
-        return None
-    paths = _state.setdefault("mtl_paths", {})
-    if key not in paths:
-        d, name = {}, None
-        try:
-            for line in open(os.path.join(AREA, "npc", "obj", "npc_%s.mtl" % key)):
-                line = line.strip()
-                if line.startswith("newmtl "):
-                    name = line[7:].lower()
-                elif line.startswith("# skyrim diffuse: ") and name:
-                    d[name] = line[18:].strip().lower()
-        except Exception:
-            pass
-        paths[key] = d
-    s = slot.lower()
-    tex = paths[key].get(s) or next((v for k, v in paths[key].items() if k.startswith(s) and len(s) >= 50), None)
-    return faces.get(tex) if tex else None
 
 
 def _material_for_slot(slot, key=None):
@@ -370,7 +353,8 @@ _READY = os.path.join(AREA, "npc_materials_ready.json")
 def _mat_stamp():
     """Changes whenever the material code is edited, so edited materials are rebuilt once and then cached again."""
     here = os.path.dirname(os.path.abspath(__file__))
-    return "|".join(str(int(os.path.getmtime(os.path.join(here, f)))) for f in ("remaster_materials.py", "ue_assets.py") if os.path.exists(os.path.join(here, f)))
+    files = "|".join(str(int(os.path.getmtime(os.path.join(here, f)))) for f in ("remaster_materials.py", "ue_assets.py") if os.path.exists(os.path.join(here, f)))
+    return "hair-tint-1|" + files
 
 
 def _ready_marks():
