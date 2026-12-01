@@ -1,0 +1,1 @@
+asset names use underscores in place of spaces

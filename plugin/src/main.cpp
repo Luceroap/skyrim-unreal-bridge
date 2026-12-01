@@ -15,6 +15,7 @@
 #include <windows.h>
 
 #include "../../shared/BridgeShared.h"
+#include "marker_filter.h"
 
 namespace
 {
@@ -523,19 +524,11 @@ namespace
 		return s;
 	}
 
-	// Editor/idle/lean/sit markers are invisible helpers; but several crafting stations are real meshes with "marker" in the name.
+	// Editor/idle/lean/sit markers are invisible helpers. Forge, tanning rack, smelter, Skyforge and
+	// the other "*marker*" furniture meshes are real and are kept (plugin/src/marker_filter.h).
 	bool IsHelperMarker(const std::string& m)
 	{
-		if (m.find("marker") == std::string::npos) {
-			return false;
-		}
-		static const char* const kKeep[] = { "forge", "tanningrack", "smelter", "grindstone", "workbench", "anvil", "enchant", "alchemy", "cookingpot", "sharpening" };
-		for (auto* k : kKeep) {
-			if (m.find(k) != std::string::npos) {
-				return false;
-			}
-		}
-		return true;
+		return SkyBridgeIsHelperMarker(m);
 	}
 
 	void RotFromAngles(float rx, float ry, float rz, float out[9])

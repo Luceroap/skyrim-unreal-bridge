@@ -691,9 +691,29 @@ class Live:
     CITY_WORLDS = {"Whiterun": "whiterunworld", "Solitude": "solitudeworld", "Windhelm": "windhelmworld",
                    "Markarth": "markarthworld", "Riften": "riftenworld"}
     LOOSE_ITEMS = {"ALCH", "BOOK", "INGR", "MISC", "WEAP", "ARMO", "KEYM", "SLGM", "AMMO", "SCRL"}
-    # furniture whose nif is named "...marker" but is the real mesh (the plugin drops every "marker" model)
+    # Fallback only, if tools/marker_filter.py cannot be imported. The real rule is is_helper_marker
+    # (forge, tanning rack, smelter, Skyforge and other visible "*marker*" meshes are kept).
     REAL_MARKERS = ("forge", "tanningrack", "smelter", "grindstone", "anvil", "workbench", "enchant", "alchemy",
-                    "cookingpot", "cookingspit")
+                    "cookingpot", "cookingspit", "sharpening", "choppingblock", "weaponrack", "oven")
+
+    @staticmethod
+    def is_helper_marker(m):
+        """True for an invisible editor/AI marker. Same function as tools/marker_filter.py."""
+        pred = getattr(Live, "_marker_pred", None)
+        if pred is None:
+            try:
+                tools = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "tools"))
+                if tools not in sys.path:
+                    sys.path.insert(0, tools)
+                import marker_filter
+                pred = marker_filter.is_helper_marker
+            except Exception:
+                pred = False
+            Live._marker_pred = pred
+        if not pred:
+            low = (m or "").lower()
+            return "marker" in low and not any(k in low for k in Live.REAL_MARKERS)
+        return pred(m)
 
     def city_world(self, ws):
         """Entering a city worldspace loads area2/world_<edid>.json (tools/distant_world.py --world <edid>): every placed
@@ -787,7 +807,7 @@ class Live:
             return False                                                  # enable-parented: quest state, trust the stream
         if m.startswith(("effects/", "fx")) or "/fx" in m:
             return False
-        return "marker" not in m or any(k in m for k in cls.REAL_MARKERS)
+        return not cls.is_helper_marker(m)
 
     def prefetch_cities(self):
         """Queue every model of the dumped interiors and the other cities that was never converted, so arriving there does

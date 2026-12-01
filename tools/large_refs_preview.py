@@ -2,6 +2,8 @@
 updated plugin streams them live. Output: area2/large_preview.json [{id, model, pos, rot(3x3 row-major), scale}]
 Usage: python -I large_refs_preview.py [worldspace edid]"""
 import json, math, os, struct, sys, zlib
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from marker_filter import is_helper_marker
 
 ROOT = r"C:\Users\Aidan\SkyrimUnrealBridge"
 ESM = r"D:\SteamLibrary\steamapps\common\Skyrim Special Edition\Data\Skyrim.esm"
@@ -65,9 +67,9 @@ for fid in sorted(large):
     r = refs.get(fid)
     if not r or "data" not in r or r.get("base") not in model_of: continue
     m = model_of[r["base"]]
-    if "marker" in m or m.startswith("effects/") or " " in m: continue
+    if is_helper_marker(m) or m.startswith("effects/"): continue
     d = r["data"]
-    out.append({"id": fid, "model": m[:-4].replace("/", "_") if m.endswith(".nif") else m,
+    out.append({"id": fid, "model": m[:-4].replace("/", "_").replace(" ", "_") if m.endswith(".nif") else m,
                 "pos": d[:3], "rot": rot_from_angles(*d[3:]), "scale": r["scale"]})
 json.dump(out, open(os.path.join(ROOT, "area2", "large_preview.json"), "w"))
 print("%d large refs exported" % len(out))

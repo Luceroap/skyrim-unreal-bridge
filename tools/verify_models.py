@@ -14,7 +14,7 @@ csv = sys.argv[3] if len(sys.argv) > 3 else os.path.join(area, "placements.csv")
 def asset(m):
     m = m.lower().replace("\\", "/")
     if m.startswith("meshes/"): m = m[7:]
-    return m[:-4].replace("/", "_") if m.endswith(".nif") else None
+    return m[:-4].replace("/", "_").replace(" ", "_") if m.endswith(".nif") else None
 
 
 def obj_bounds(path):

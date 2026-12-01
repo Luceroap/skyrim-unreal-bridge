@@ -1,10 +1,12 @@
 """Offline test (no editor): space-named models get whitespace-free asset names and are held back until the converter
 signals support (area2/spaced_names_ok.txt). Run: python area2/test_spaced_names.py"""
-import json, os, sys, tempfile, types
+import ctypes, json, os, sys, tempfile, types
 from unittest import mock
 
-ROOT = r"C:\Users\Aidan\SkyrimUnrealBridge"
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.modules["unreal"] = mock.MagicMock()
+if not hasattr(ctypes, "windll"):
+    ctypes.windll = mock.MagicMock()
 sys.path.insert(0, os.path.join(ROOT, "unreal", "SkyBridge"))
 src = open(os.path.join(ROOT, "unreal", "SkyBridge", "live_bridge.py"), encoding="utf-8").read()
 assert src.rstrip().endswith("start()")
