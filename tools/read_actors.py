@@ -1,5 +1,8 @@
 """Print a summary of the plugin's actor pose stream."""
-import ctypes, ctypes.wintypes as wt, struct
+import ctypes, ctypes.wintypes as wt, os, struct, sys
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "unreal", "SkyBridge"))
+import bridge_layout as BL
+import phys_bones
 k = ctypes.windll.kernel32
 k.OpenFileMappingW.restype = ctypes.c_void_p
 k.MapViewOfFile.restype = ctypes.c_void_p
@@ -27,3 +30,7 @@ for i in range(min(nA, 8)):
         for j in range(min(nb, 4)):
             nn, par, x, y, z, qx, qy, qz, qw = struct.unpack_from("<Hh3f4f", b, 180 + j * 32)
             print("   bone %-22s parent %3d pos %.1f,%.1f,%.1f quat %.2f,%.2f,%.2f,%.2f" % (names[nn], par, x, y, z, qx, qy, qz, qw))
+if ver >= BL.ACTORS_VERSION:
+    block = ctypes.string_at(p + BL.ACTOR_PHYS_OFF, BL.PHYS_HDR.size + min(nA, 8) * BL.PHYS_ACTOR)
+    phys = phys_bones.decode_phys_block(block, min(nA, 8))
+    print("cloth/hair tail: version %d, first actors extra bones %s" % (ver, [len(b) for b in phys]))

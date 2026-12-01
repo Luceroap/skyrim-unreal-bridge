@@ -128,11 +128,11 @@ constexpr SIZE_T ActorPoseSize = sizeof(SkyBridge::ActorPose);
 
 struct USkyNpcRuntime::FImpl
 {
-	HANDLE ActorsMap = nullptr; const uint8* ActorsView = nullptr;
+	HANDLE ActorsMap = nullptr; const uint8* ActorsView = nullptr; SIZE_T ActorsMapped = 0;
 	HANDLE GearMap = nullptr; const uint8* GearView = nullptr;
 	uint32 LastSeq = 0xFFFFFFFFu;
 	double LastPoll = 0, LastGear = 0;
-	TArray<uint8> Buf;
+	TArray<uint8> Buf, PhysBuf;
 	TArray<uint8> NameTable;
 	TArray<FString> Names;
 	TMap<FString, int32> NameToIdx;
@@ -198,7 +198,8 @@ static FRestSkeleton& LoadRest(USkyNpcRuntime::FImpl& I, const FString& Key)
 		for (int32 i = 0; i < 9; ++i) B.R[i] = (*Rot)[i]->AsNumber();
 		for (int32 i = 0; i < 3; ++i) B.P[i] = (*Pos)[i]->AsNumber();
 		B.UeName = FName(*UeBoneName(B.Name));
-		static const TCHAR* Minor[] = { TEXT("Finger"), TEXT("Toe"), TEXT("Breast"), TEXT("Butt"), TEXT("Belly"), TEXT("Anus"), TEXT("Pussy"), TEXT("Genitals") };
+		static const TCHAR* Minor[] = { TEXT("Finger"), TEXT("Toe"), TEXT("Breast"), TEXT("Butt"), TEXT("Belly"), TEXT("Anus"), TEXT("Pussy"), TEXT("Genitals"),
+			TEXT("HDT"), TEXT("SMP"), TEXT("Hair"), TEXT("Skirt"), TEXT("Cape"), TEXT("Cloak"), TEXT("Braid"), TEXT("Ponytail"), TEXT("Tail") };
 		for (const TCHAR* M : Minor) if (B.Name.Contains(M)) { B.bMinor = true; break; }
 		R.Index.Add(B.Name, R.Bones.Num());
 		R.Bones.Add(B);
@@ -458,7 +459,19 @@ void USkyNpcRuntime::Update(UWorld* World, const float* CamSky)
 	if (!Impl.IsValid()) Impl = MakeShared<FImpl>();
 	FImpl& I = *Impl;
 	const double Now = FPlatformTime::Seconds();
-	if (!I.ActorsView) { I.ActorsView = OpenView(I.ActorsMap, SkyBridge::kActorsName, SkyBridge::kActorsSize); if (!I.ActorsView) return; }
+	if (!I.ActorsView)
+	{
+		// New plugin publishes a larger mapping. An older plugin's mapping is the v1 prefix; asking for the
+		// larger size fails, and the fallback still reads body poses.
+		I.ActorsView = OpenView(I.ActorsMap, SkyBridge::kActorsName, SkyBridge::kActorsSize);
+		I.ActorsMapped = SkyBridge::kActorsSize;
+		if (!I.ActorsView)
+		{
+			I.ActorsView = OpenView(I.ActorsMap, SkyBridge::kActorsName, SkyBridge::kActorsV1Size);
+			I.ActorsMapped = SkyBridge::kActorsV1Size;
+		}
+		if (!I.ActorsView) return;
+	}
 
 	// 1) new stream sample (checked at most 60 Hz; the stream itself is ~30 Hz)
 	const volatile uint32* SeqPtr = (const volatile uint32*)(I.ActorsView + 8);
@@ -476,6 +489,13 @@ void USkyNpcRuntime::Update(UWorld* World, const float* CamSky)
 			const SIZE_T Bytes = SkyBridge::kActorPosesOff + (SIZE_T)nA * ActorPoseSize;
 			I.Buf.SetNumUninitialized((int32)Bytes, EAllowShrinking::No);
 			FMemory::Memcpy(I.Buf.GetData(), I.ActorsView, Bytes);
+			I.PhysBuf.Reset();
+			if (Hd->version >= SkyBridge::kActorsVersion && I.ActorsMapped >= SkyBridge::kActorsSize)
+			{
+				const SIZE_T PB = sizeof(SkyBridge::PhysHeader) + (SIZE_T)nA * sizeof(SkyBridge::PhysActor);
+				I.PhysBuf.SetNumUninitialized((int32)PB, EAllowShrinking::No);
+				FMemory::Memcpy(I.PhysBuf.GetData(), I.ActorsView + SkyBridge::kActorPhysOff, PB);
+			}
 			bOk = (*SeqPtr == S0);
 		}
 		if (bOk)
@@ -601,6 +621,31 @@ void USkyNpcRuntime::Update(UWorld* World, const float* CamSky)
 						FSBone& SB = S->B[(*NM)[AB.name]];
 						SB.bValid = true; for (int32 k = 0; k < 3; ++k) SB.P[k] = AB.pos[k];
 						SB.Q = { AB.quat[0], AB.quat[1], AB.quat[2], AB.quat[3] };
+					}
+				}
+				if (I.PhysBuf.Num() >= (int32)sizeof(SkyBridge::PhysHeader))
+				{
+					const SkyBridge::PhysHeader* PH = (const SkyBridge::PhysHeader*)I.PhysBuf.GetData();
+					if (PH->magic == SkyBridge::kPhysMagic && C.Ix < (int32)PH->nActors)
+					{
+						const SkyBridge::PhysActor* PA = (const SkyBridge::PhysActor*)(
+							I.PhysBuf.GetData() + sizeof(SkyBridge::PhysHeader) + (SIZE_T)C.Ix * sizeof(SkyBridge::PhysActor));
+						if (PA->id == A->id)
+						{
+							const int32 PN = FMath::Min<int32>((int32)PA->nBones, (int32)SkyBridge::kMaxPhysBones);
+							for (int32 b = 0; b < PN; ++b)
+							{
+								if (!PA->bones[b].name[0]) continue;
+								const FString BoneName = UTF8_TO_TCHAR(PA->bones[b].name);
+								const int32* Ix = Rest.Index.Find(BoneName);
+								if (!Ix) continue;
+								FSBone& SB = S->B[*Ix];
+								if (SB.bValid) continue;   // a body bone of the same name already won
+								SB.bValid = true;
+								for (int32 k = 0; k < 3; ++k) SB.P[k] = PA->bones[b].pos[k];
+								SB.Q = { PA->bones[b].quat[0], PA->bones[b].quat[1], PA->bones[b].quat[2], PA->bones[b].quat[3] };
+							}
+						}
 					}
 				}
 				if (!RootB) RootB = &A->bones[0];          // creatures: first bone of the tree

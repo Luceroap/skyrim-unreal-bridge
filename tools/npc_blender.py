@@ -1,6 +1,8 @@
 """Build a skinned character FBX (armature + joined body/hands/feet mesh) from npc_skin.py output.
 Run: D:\\blender.exe -b -P npc_blender.py -- <skin_dir> <male|female> <out.fbx>
-Same conventions as blender_export.py (Skyrim units * 0.014287 m, axis_forward -Y, up Z). Bones: every 'NPC ...' node + its ancestors."""
+Same conventions as blender_export.py (Skyrim units * 0.014287 m, axis_forward -Y, up Z). Bones: every 'NPC ...' node,
+cloth/hair physics nodes (HDT / SMP / hair / skirt / cape / cloak / braid / tail), and their ancestors.
+Keep this name test in sync with unreal/SkyBridge/phys_bones.py keep_skeleton_bone."""
 import bpy, json, os, sys
 from mathutils import Matrix, Vector
 
@@ -18,6 +20,16 @@ for a in args[3:]:
         extra_parts.append(a)
 SCALE = 0.014287
 
+def _keep_bone(name):
+    n = name.lower()
+    if n.startswith(("cme ", "cme_", "mov ", "mov_", "weapon", "quiver", "shield", "default ")):
+        return False
+    if name.startswith("NPC"):
+        return True
+    if n.startswith("hdt") or n.startswith("smp"):
+        return True
+    return any(k in n for k in ("hair", "skirt", "cape", "cloak", "braid", "ponytail", "tail"))
+
 bpy.ops.wm.read_factory_settings(use_empty=True)
 skel = json.load(open(os.path.join(skin_dir, "skeleton_%s.json" % sex)))
 
@@ -29,7 +41,7 @@ if creature:
         for sh in json.load(open(os.path.join(skin_dir, pf))):
             used.update(n for n in sh["bones"] if n)
 for i, b in enumerate(skel):
-    if (b["name"] in used) if creature else b["name"].startswith("NPC"):
+    if (b["name"] in used) if creature else _keep_bone(b["name"]):
         j = i
         while j >= 0 and j not in keep:
             keep.add(j); j = skel[j]["parent"]

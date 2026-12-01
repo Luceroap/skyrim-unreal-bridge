@@ -7,8 +7,16 @@ actor's own placement is the streamed root node 'NPC'. In the rest pose (skeleto
   Rl = Rroot^T R_i,  pl = Rroot^T (p_i - p_root),  Rd = Rl R0_i^T,  td = pl - Rd p0_i
 then in imported space the bone's component-space pose is  rot = (F Rd F) * RB0_i,  loc = (F Rd F) * tB0_i + k F td,  where (RB0_i, tB0_i)
 is the bone's reference pose read from the imported mesh."""
-import ctypes, glob, json, math, os, re, shutil, struct, time
+import ctypes, glob, json, math, os, re, shutil, struct, sys, time
 import unreal
+
+try:
+    import bridge_layout as BL
+    import phys_bones
+except ImportError:
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import bridge_layout as BL
+    import phys_bones
 
 AREA = r"C:\Users\Aidan\SkyrimUnrealBridge\area2"
 EXPORT = os.path.join(AREA, "npc", "export")
@@ -121,6 +129,8 @@ def parse_bones(a):
         n = len(names)
         a["bones"] = {names[ni]: ((x, y, z), (qx, qy, qz, qw))
                       for ni, par, x, y, z, qx, qy, qz, qw in BONE.iter_unpack(buf[o + 180:o + 180 + nb * 32]) if ni < n}
+        if a.get("phys") and phys_bones.APPLY:
+            phys_bones.merge_phys(a["bones"], a["phys"])   # cloth/hair tail; body bones of the same name win
     return a["bones"]
 
 
@@ -136,6 +146,10 @@ def read_actors(cam=None, radius=None, lazy=False):
         hdr = struct.unpack("<8I", ctypes.string_at(p, 32))
         nA = min(hdr[4], 96)
         buf = ctypes.string_at(p, POSES_OFF + nA * APOSE)
+        phys_block = b""
+        if hdr[1] >= BL.ACTORS_VERSION:
+            # Tail is absent on a version 1 plugin; reading it there would walk off the mapping.
+            phys_block = ctypes.string_at(p + BL.ACTOR_PHYS_OFF, BL.PHYS_HDR.size + nA * BL.PHYS_ACTOR)
         s1, = struct.unpack_from("<I", ctypes.string_at(p + 8, 4))
         if s0 != s1:
             continue
@@ -144,6 +158,7 @@ def read_actors(cam=None, radius=None, lazy=False):
             _state["name_table"] = table
             _state["names"] = [table[i * NAMELEN:(i + 1) * NAMELEN].split(b"\0")[0].decode("latin1") for i in range(hdr[5])]
         names = _state["names"]
+        phys_by_actor = phys_bones.decode_phys_block(phys_block, nA) if phys_block else []
         actors = []
         for i in range(nA):
             o = POSES_OFF + i * APOSE
@@ -151,7 +166,8 @@ def read_actors(cam=None, radius=None, lazy=False):
             pos = struct.unpack_from("<3f", buf, o + 16)
             nm = buf[o + 132:o + 180].split(b"\0")[0].decode("latin1")
             a = dict(id=id_, base=base, flags=flags, pos=pos, name=nm, bones=None, _raw=(buf, o, min(nb, MAXBONES), names),
-                     skel=buf[o + 36:o + 132].split(b"\0")[0].decode("latin1"), scale=struct.unpack_from("<f", buf, o + 32)[0])
+                     skel=buf[o + 36:o + 132].split(b"\0")[0].decode("latin1"), scale=struct.unpack_from("<f", buf, o + 32)[0],
+                     phys=phys_by_actor[i] if i < len(phys_by_actor) else [])
             if not lazy:
                 if cam is not None and math.dist(pos, cam) > radius:
                     a["bones"] = {}; del a["_raw"]
@@ -461,7 +477,7 @@ def _plan(entry, sex):
         qRB0, tB0 = entry["rest0q"][un]
         H = qmul(qflip(qconj(mat_to_quat(R0))), qRB0)
         c = (FLIP[0] * tB0[0] - U * p0[0], FLIP[1] * tB0[1] - U * p0[1], FLIP[2] * tB0[2] - U * p0[2])
-        minor = any(k in name for k in ("Finger", "Toe", "Breast", "Butt", "Belly", "Anus", "Pussy", "Genitals"))
+        minor = phys_bones.is_minor_bone(name)   # fingers, body jiggle, and cloth/hair (HDT / SMP) past ~10 m
         plan.append((name, un, mv(tr(R0), c), H, minor))
     entry["plan"], entry["plan_sex"] = plan, sex
     return plan
@@ -762,6 +778,7 @@ def tick(live):
     """Every editor frame: smooth each NPC between stream samples. When the stream has a new frame (seq changed, ~30 Hz,
     checked at most UPDATE_HZ): read it, spawn/despawn, record the samples."""
     import live_bridge as lb
+    phys_bones.APPLY = "nophys" not in getattr(live, "_flags", ())
     now = time.time()
     if now - _state["last"] >= 1.0 / UPDATE_HZ and live.pkt is not None:
         _state["last"] = now

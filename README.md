@@ -239,7 +239,7 @@ C++ `EnsureMeshRenderable` gates meshes).
   geometry is cheap, so per-model instancing of the streamed actors is not worth it yet.
 - **Other cities:** ~700 models of Solitude/Windhelm/Markarth/Riften are converted in the background (40 per batch,
   after the previous batch, so live requests are not delayed) and imported only when you enter that city.
-- **Doors** still do not open in Unreal (nif animation, not streamed); requested from Claude Code.
+- **Doors** stay shut until you opt in. The plugin can stream the nif hinge (open/closed plus the animated node's transform) and Unreal rotates the mesh to match. Off by default: see "Door hinges and cloth/hair bones" at the end of this file.
 
 ## Whiterun interiors (2026-10-27 late night)
 - `python tools\distant_world.py --interiors Whiterun` dumps the 27 interior cells whose editor id starts with
@@ -332,7 +332,7 @@ C++ `EnsureMeshRenderable` gates meshes).
 - **Sliding walkers:** Skyrim does not animate actors it is not drawing (out of its view, occluded, far), so their
   streamed skeleton is frozen (or in the bind A-pose) while they walk. `npc_live` detects that (limbs unchanged while
   moving) and plays a gait cycle recorded from a walker Skyrim is animating. Check: `python area2/probe_stream_limbs.py`.
-- Still open: hair colour tint (needs the NPC hair colour from the converter), cloth/hair physics bones.
+- Still open: hair colour tint (needs the NPC hair colour from the converter). Cloth/hair physics bones stream only while `SkyrimUnrealBridge.physicsbones` exists (see the end of this file).
 - Close-up check without moving your camera: `python area2/cap.py "Aela,Carlotta" 230 body` -> `area2/body_all.png`.
 
 ## Sharper picture: newer DLSS models, close-range detail (2026-10-27 late night)
@@ -361,3 +361,34 @@ C++ `EnsureMeshRenderable` gates meshes).
   packet v3 carries the crosshair target; `remaster_watch.py` draws it under the crosshair in Skyrim's style.
 - Texture streaming pool 5000 -> 3000 MB in `DefaultEngine.ini` (same as `play.py`): with Skyrim and the editor both
   running, the PC was down to 0.5 GB of free RAM.
+
+## Door hinges and cloth/hair bones (off until you opt in)
+
+Skyrim opens a door by rotating a node inside the nif. The reference's own position does not change, so Unreal used to
+leave the mesh shut. NPCs with HDT-SMP (or similarly named) cloth and hair were posed from the body skeleton only; those
+bones were skipped so they would not crowd the 320 body slots.
+
+Both streams are appended after the old blocks. A reader that still uses the version 1 sizes never sees the tail, and
+`WRef` / `ActorPose` keep their old stride. The camera packet stays version 3.
+
+- World stream version 2, after the lights: `WAnimHeader` + one `WAnim` per reference (open state, hinge position, hinge
+  rotation). `python tools/read_world.py` prints the tail. Unreal applies it in `live_bridge.apply_doors` (the mesh
+  component orbits the hinge; a portcullis slides).
+- Actor stream version 2, after the 320-bone poses: `PhysHeader` + up to 48 cloth/hair bones per actor, inline names.
+  `npc_live` merges them into the pose and `ApplyPose` drives any bone the mesh and the rest-pose json both have.
+  `python tools/read_actors.py` prints how many extra bones the first actors carry.
+
+Nothing is collected until you create the flag file, the same way `.autodump` works:
+
+```
+Data\SKSE\Plugins\SkyrimUnrealBridge.doors
+Data\SKSE\Plugins\SkyrimUnrealBridge.physicsbones
+```
+
+Delete the file to turn that stream off. `nodoors` or `nophys` in `area2/debug_flags.txt` turns the Unreal side off
+even if the plugin is writing. Offline check (no game): `python tools/test_door_physics.py`. How to test in Skyrim:
+`notes/TEST_DOORS_AND_PHYSICS.md`.
+
+A gate made of two separate references opens as two meshes. One nif with two swinging panels follows a single hinge
+(the node whose name looks like a door, or the one that is actually rotating). Cloth and hair only move in Unreal after
+that NPC is rebuilt so the FBX contains those bones (`tools/npc_blender.py` now keeps them).

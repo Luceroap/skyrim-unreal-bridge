@@ -1,6 +1,7 @@
 // Shared-memory layout between the SKSE plugin (writer) and Unreal (reader).
 // Mapping name: "Local\\SkyrimUnrealBridge_v1". Skyrim world coordinates (units, X east, Y north, Z up).
 #pragma once
+#include <cstddef>
 #include <cstdint>
 
 namespace SkyBridge
@@ -55,7 +56,11 @@ namespace SkyBridge
 	// Layout: WorldHeader | char models[kMaxModels][kModelLen] | WRef refs[kMaxRefs] | WLight lights[kMaxLights]
 	constexpr const wchar_t* kWorldName = L"Local\\SkyrimUnrealBridge_world_v1";
 	constexpr std::uint32_t kWorldMagic = 0x444C5257;  // 'WRLD'
+	constexpr std::uint32_t kWorldVersion = 2;         // 1 = header/models/refs/lights only; 2 appends WAnimHeader + WAnim[kMaxRefs]
 	constexpr std::uint32_t kMaxModels = 4096, kMaxRefs = 16384, kMaxLights = 512, kModelLen = 128;
+	// WAnim::state matches BGSOpenCloseForm::OPEN_STATE. WAnim::flags bit0 = openable, bit1 = hinge transform valid.
+	constexpr std::uint32_t kAnimMagic = 0x4D494E41;  // 'ANIM'
+	constexpr std::uint32_t kDoorOpenable = 1u << 0, kDoorHinge = 1u << 1;
 #pragma pack(push, 4)
 	struct WorldHeader
 	{
@@ -76,11 +81,27 @@ namespace SkyBridge
 		float col[3];
 		float radius, fade, dimmer;
 	};
+	// Appended after the v1 world block when WorldHeader::version >= 2. Parallel to refs[] (same index).
+	// A v1 reader maps or copies only kWorldV1Size bytes and never sees this tail, so WRef's stride stays 64.
+	// Written only while Data/SKSE/Plugins/SkyrimUnrealBridge.doors exists; otherwise nAnims is 0.
+	struct WAnimHeader
+	{
+		std::uint32_t magic, version, seq, nAnims;  // seqlock of its own, so hinges can update between world scans
+	};
+	struct WAnim
+	{
+		std::uint32_t state;    // 0 none, 1 open, 2 opening, 3 closed, 4 closing
+		std::uint32_t flags;    // kDoorOpenable, kDoorHinge
+		float         hinge[3]; // animated-node world position (Skyrim units)
+		float         rot[9];   // animated-node world rotation, row-major, same convention as WRef::rot
+	};
 #pragma pack(pop)
 	constexpr std::size_t kWorldModelsOff = sizeof(WorldHeader);
 	constexpr std::size_t kWorldRefsOff = kWorldModelsOff + std::size_t(kMaxModels) * kModelLen;
 	constexpr std::size_t kWorldLightsOff = kWorldRefsOff + std::size_t(kMaxRefs) * sizeof(WRef);
-	constexpr std::size_t kWorldSize = kWorldLightsOff + std::size_t(kMaxLights) * sizeof(WLight);
+	constexpr std::size_t kWorldV1Size = kWorldLightsOff + std::size_t(kMaxLights) * sizeof(WLight);
+	constexpr std::size_t kWorldAnimOff = kWorldV1Size;
+	constexpr std::size_t kWorldSize = kWorldAnimOff + sizeof(WAnimHeader) + std::size_t(kMaxRefs) * sizeof(WAnim);
 
 	// ---- Actor pose stream (third mapping): every loaded actor's skeleton (named NiNodes), ~30 Hz ----
 	// Layout: ActorHeader | char boneNames[kMaxBoneNames][kBoneNameLen] | ActorPose actors[kMaxActors]
@@ -89,7 +110,10 @@ namespace SkyBridge
 	// depth-first order of the actor's 3D tree, so parents precede children (ABone::parent indexes this actor's list).
 	constexpr const wchar_t* kActorsName = L"Local\\SkyrimUnrealBridge_actors_v1";
 	constexpr std::uint32_t kActorsMagic = 0x52544341;  // 'ACTR'
+	constexpr std::uint32_t kActorsVersion = 2;  // 1 = header/names/poses; 2 appends PhysHeader + PhysActor[kMaxActors]
 	constexpr std::uint32_t kMaxActors = 96, kMaxBones = 320, kMaxBoneNames = 512, kBoneNameLen = 40, kSkelLen = 96;
+	constexpr std::uint32_t kMaxPhysBones = 48;
+	constexpr std::uint32_t kPhysMagic = 0x53594850;  // 'PHYS'
 	constexpr std::uint32_t kActorIsPlayer = 1u << 0, kActorDead = 1u << 1, kActorFemale = 1u << 2, kActorWeaponDrawn = 1u << 3;
 #pragma pack(push, 4)
 	struct ActorHeader
@@ -116,10 +140,45 @@ namespace SkyBridge
 		char          name[48];            // display name
 		ABone         bones[kMaxBones];
 	};
+	// Appended after the v1 actor block when ActorHeader::version >= 2. One PhysActor per streamed actor, same order,
+	// matched by id. Cloth/hair bones (HDT-SMP and similar) live here so they do not consume the 320 body slots.
+	// A v1 reader stops at kActorsV1Size. Written only while Data/SKSE/Plugins/SkyrimUnrealBridge.physicsbones exists.
+	struct PhysBone
+	{
+		char          name[kBoneNameLen];
+		std::int16_t  parent;   // unused by the pose math (transforms are world-space); -1
+		std::uint16_t flags;
+		float         pos[3];
+		float         quat[4];  // world rotation x,y,z,w
+	};
+	struct PhysActor
+	{
+		std::uint32_t id;
+		std::uint32_t nBones;
+		PhysBone      bones[kMaxPhysBones];
+	};
+	struct PhysHeader
+	{
+		std::uint32_t magic, version, seq, nActors;
+	};
 #pragma pack(pop)
 	constexpr std::size_t kActorNamesOff = sizeof(ActorHeader);
 	constexpr std::size_t kActorPosesOff = kActorNamesOff + std::size_t(kMaxBoneNames) * kBoneNameLen;
-	constexpr std::size_t kActorsSize = kActorPosesOff + std::size_t(kMaxActors) * sizeof(ActorPose);
+	constexpr std::size_t kActorsV1Size = kActorPosesOff + std::size_t(kMaxActors) * sizeof(ActorPose);
+	constexpr std::size_t kActorPhysOff = kActorsV1Size;
+	constexpr std::size_t kActorsSize = kActorPhysOff + sizeof(PhysHeader) + std::size_t(kMaxActors) * sizeof(PhysActor);
+
+	static_assert(sizeof(WRef) == 64, "WRef");
+	static_assert(sizeof(WAnim) == 56, "WAnim");
+	static_assert(sizeof(WAnimHeader) == 16, "WAnimHeader");
+	static_assert(sizeof(ABone) == 32, "ABone");
+	static_assert(offsetof(ActorPose, bones) == 180, "ActorPose.bones");
+	static_assert(sizeof(PhysBone) == 72, "PhysBone");
+	static_assert(sizeof(PhysActor) == 3464, "PhysActor");
+	static_assert(sizeof(PhysHeader) == 16, "PhysHeader");
+	static_assert(kWorldVersion == 2, "world version");
+	static_assert(kActorsVersion == 2, "actors version");
+	static_assert(kVersion == 3, "camera packet version");
 
 	// ---- Gear stream (fourth mapping, ~1 Hz): the armor/clothing each actor currently wears ----
 	// Layout: GearHeader | ActorGear gear[kMaxActors]  (same actor order as the pose stream is NOT guaranteed: match by `id`)

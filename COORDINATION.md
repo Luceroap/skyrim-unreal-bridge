@@ -214,6 +214,7 @@ Editor crash 23:38:11 (before the sub-agents started): EXCEPTION_ACCESS_VIOLATIO
 right after an NPC bone-probe exec script; restarted with `play.py --keep-weather` (Skyrim untouched).
 
 ## Decision log
+- 2026-12-01 (Cursor): Door hinges and cloth/hair bones. World stream version 2 appends `WAnimHeader` + `WAnim[kMaxRefs]` after `kWorldV1Size` (old stride of `WRef` is unchanged). Actor stream version 2 appends `PhysHeader` + `PhysActor[kMaxActors]` after `kActorsV1Size` (the 320 body bones are unchanged). Both are off until `Data/SKSE/Plugins/SkyrimUnrealBridge.doors` and `SkyrimUnrealBridge.physicsbones` exist. Unreal: `live_bridge.apply_doors`, `npc_live` merges the tail into `ApplyPose`. Test: `python tools/test_door_physics.py`. In-game steps: `notes/TEST_DOORS_AND_PHYSICS.md`.
 - 2026-10-27 23:45 (Cursor sub-agent watchdog): new `tools/editor_watchdog.py` (mine), **running now** (pythonw, started hidden
   via WMI, single instance via mutex `Local\SkyBridgeEditorWatchdog`). Every 5 s: if Skyrim runs and is in the world, NO
   UnrealEditor.exe for >= 30 s, no build/headless editor (UBT/MSBuild/cl/link/UnrealEditor-Cmd) running, >= 6 GB RAM free, and
