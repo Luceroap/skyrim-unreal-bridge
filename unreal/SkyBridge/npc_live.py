@@ -7,12 +7,17 @@ actor's own placement is the streamed root node 'NPC'. In the rest pose (skeleto
   Rl = Rroot^T R_i,  pl = Rroot^T (p_i - p_root),  Rd = Rl R0_i^T,  td = pl - Rd p0_i
 then in imported space the bone's component-space pose is  rot = (F Rd F) * RB0_i,  loc = (F Rd F) * tB0_i + k F td,  where (RB0_i, tB0_i)
 is the bone's reference pose read from the imported mesh."""
-import ctypes, glob, json, math, os, re, shutil, struct, time
+import glob, json, math, os, re, shutil, struct, sys, time
 import unreal
+
+_tools = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "tools")
+if _tools not in sys.path:
+    sys.path.insert(0, _tools)
+import bridge_logic as BL
 
 AREA = r"C:\Users\Aidan\SkyrimUnrealBridge\area2"
 EXPORT = os.path.join(AREA, "npc", "export")
-U = 1.4287
+U = BL.U
 MAX_NPCS = 12
 CREATURE_SLOTS = 6                   # of those, up to this many are reserved for the nearest creatures
 RADIUS = 5200.0                      # Skyrim units from the camera (~75 m)
@@ -20,10 +25,27 @@ POSE_BUDGET = (0.002, 0.008, 0.08)  # limb updates (~0.4-1.4 ms each, most overd
 UPDATE_HZ = 60.0                     # stream polls; the stream itself is ~30 Hz, motion in between is interpolated every frame
 FLIP = (1.0, -1.0, 1.0)
 
-k32 = ctypes.windll.kernel32
-k32.OpenFileMappingW.restype = ctypes.c_void_p
-k32.MapViewOfFile.restype = ctypes.c_void_p
-k32.MapViewOfFile.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_size_t]
+def _open_mapping(name):
+    """Recording buffer when one is installed, otherwise the Windows mapping. None if neither is there."""
+    try:
+        import bridge_fake
+        view = bridge_fake.view_for(name)
+    except ImportError:
+        view = None
+    if view is not None:
+        return view
+    if sys.platform != "win32":
+        return None
+    import ctypes
+    k32 = ctypes.windll.kernel32
+    k32.OpenFileMappingW.restype = ctypes.c_void_p
+    k32.MapViewOfFile.restype = ctypes.c_void_p
+    k32.MapViewOfFile.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_size_t]
+    h = k32.OpenFileMappingW(4, False, name)
+    if not h:
+        return None
+    return k32.MapViewOfFile(h, 4, 0, 0, 0)
+
 
 MAXB, NAMELEN, MAXBONES = 512, 40, 320
 APOSE = 180 + MAXBONES * 32
@@ -104,11 +126,10 @@ def qnlerp(a, b, t):
 # ---------------------------------------------------------------- stream
 def stream_seq():
     if _state["map"] is None:
-        h = k32.OpenFileMappingW(4, False, "Local\\SkyrimUnrealBridge_actors_v1")
-        if not h:
+        _state["map"] = _open_mapping("Local\\SkyrimUnrealBridge_actors_v1")
+        if _state["map"] is None:
             return None
-        _state["map"] = k32.MapViewOfFile(h, 4, 0, 0, 0)
-    return struct.unpack_from("<I", ctypes.string_at(_state["map"] + 8, 4))[0]
+    return struct.unpack_from("<I", BL.mem_read(_state["map"], 8, 4))[0]
 
 
 BONE = struct.Struct("<Hh3f4f")
@@ -130,13 +151,13 @@ def read_actors(cam=None, radius=None, lazy=False):
         return None
     p = _state["map"]
     for _ in range(4):
-        s0, = struct.unpack_from("<I", ctypes.string_at(p + 8, 4))
+        s0, = struct.unpack_from("<I", BL.mem_read(p, 8, 4))
         if s0 & 1:
             continue
-        hdr = struct.unpack("<8I", ctypes.string_at(p, 32))
+        hdr = struct.unpack("<8I", BL.mem_read(p, 0, 32))
         nA = min(hdr[4], 96)
-        buf = ctypes.string_at(p, POSES_OFF + nA * APOSE)
-        s1, = struct.unpack_from("<I", ctypes.string_at(p + 8, 4))
+        buf = BL.mem_read(p, 0, POSES_OFF + nA * APOSE)
+        s1, = struct.unpack_from("<I", BL.mem_read(p, 8, 4))
         if s0 != s1:
             continue
         table = buf[32:32 + hdr[5] * NAMELEN]
@@ -708,13 +729,12 @@ def read_gear():
         return _gear["data"]
     _gear["last"] = now
     if _gear["map"] is None:
-        h = k32.OpenFileMappingW(4, False, "Local\\SkyrimUnrealBridge_gear_v1")
-        if not h:
+        _gear["map"] = _open_mapping("Local\\SkyrimUnrealBridge_gear_v1")
+        if _gear["map"] is None:
             return _gear["data"]
-        _gear["map"] = k32.MapViewOfFile(h, 4, 0, 0, 0)
     p = _gear["map"]
-    n = min(struct.unpack("<5I", ctypes.string_at(p, 20))[4], 96)
-    buf = ctypes.string_at(p, 32 + n * GEAR_SZ)
+    n = min(struct.unpack("<5I", BL.mem_read(p, 0, 20))[4], 96)
+    buf = BL.mem_read(p, 0, 32 + n * GEAR_SZ)
     d = {}
     for i in range(n):
         o = 32 + i * GEAR_SZ
@@ -798,7 +818,7 @@ def _has_fbx(base):
 
 
 def _read_and_spawn(live, lb, now):
-    v = struct.unpack(lb.PKT_FMT, ctypes.string_at(live.pkt, lb.PKT_SIZE))
+        v = struct.unpack(lb.PKT_FMT, BL.mem_read(live.pkt, 0, lb.PKT_SIZE))
     cam = v[10:13]
     actors = read_actors(lazy=True)
     if actors is None:

@@ -10,22 +10,32 @@ import unreal
 
 ROOT = r"C:\Users\Aidan\SkyrimUnrealBridge"
 sys.path.insert(0, os.path.join(ROOT, "unreal", "SkyBridge"))      # so `import ue_assets` works inside the editor
+_tools = os.path.join(ROOT, "tools")
+try:                                                               # exec'd tests have no __file__; the editor does
+    _tools_alt = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "tools"))
+    if os.path.isdir(_tools_alt):
+        _tools = _tools_alt
+except NameError:
+    pass
+if _tools not in sys.path:
+    sys.path.insert(0, _tools)
+import bridge_logic as BL                                          # packet layout, weather, dedupe: shared with the tests
 import atmosphere
 AREA = os.path.join(ROOT, "area2")
-U = 1.4287                                   # Skyrim units -> cm
+U = BL.U                                     # Skyrim units -> cm
 MAX_SPAWN_PER_TICK = 30
 WORLD_RADIUS = 14000.0                       # must match the plugin
 RAIN_BOX, RAIN_HEIGHT = 1600.0, 1200.0       # must match remaster_materials.RAIN_BOX/RAIN_HEIGHT
 SEA_LEVEL = -14000.0 * U                     # Skyrim's sea level (cm): planet surface for the atmosphere and clouds
 
-# ---- shared memory layout (see shared/BridgeShared.h)
-PKT_FMT = "<4I21f2I64s64s64sI11fI21f"; PKT_SIZE = struct.calcsize(PKT_FMT)   # version 2 (a v1 writer leaves the tail 0)
-MAX_MODELS, MAX_REFS, MAX_LIGHTS, MODEL_LEN = 4096, 16384, 512, 128
-HDR_FMT = "<8I"; HDR = struct.calcsize(HDR_FMT)
-REF_FMT = "<II3f9ffI"; REF = struct.calcsize(REF_FMT)
-LIGHT_FMT = "<9f"; LIGHT = struct.calcsize(LIGHT_FMT)
-MODELS_OFF = HDR; REFS_OFF = MODELS_OFF + MAX_MODELS * MODEL_LEN; LIGHTS_OFF = REFS_OFF + MAX_REFS * REF
-WORLD_SIZE = LIGHTS_OFF + MAX_LIGHTS * LIGHT
+# ---- shared memory layout (see shared/BridgeShared.h and tools/bridge_logic.py)
+PKT_FMT, PKT_SIZE = BL.PKT_FMT, BL.PKT_SIZE  # version 2 (a v1 writer leaves the tail 0; v3 crosshair is past this)
+MAX_MODELS, MAX_REFS, MAX_LIGHTS, MODEL_LEN = BL.MAX_MODELS, BL.MAX_REFS, BL.MAX_LIGHTS, BL.MODEL_LEN
+HDR_FMT, HDR = BL.HDR_FMT, BL.HDR
+REF_FMT, REF = BL.REF_FMT, BL.REF_SIZE
+LIGHT_FMT, LIGHT = BL.LIGHT_FMT, BL.LIGHT_SIZE
+MODELS_OFF, REFS_OFF, LIGHTS_OFF = BL.MODELS_OFF, BL.REFS_OFF, BL.LIGHTS_OFF
+WORLD_SIZE = BL.WORLD_SIZE
 
 k32 = ctypes.windll.kernel32
 k32.OpenFileMappingW.restype = ctypes.c_void_p
@@ -33,7 +43,19 @@ k32.MapViewOfFile.restype = ctypes.c_void_p
 k32.MapViewOfFile.argtypes = [ctypes.c_void_p, wt.DWORD, wt.DWORD, wt.DWORD, ctypes.c_size_t]
 
 
+def _recording_view(name):
+    """A .skyrec buffer when SKYBRIDGE_RECORDING is set or bridge_fake.install() was called. Else None."""
+    try:
+        import bridge_fake
+    except ImportError:
+        return None
+    return bridge_fake.view_for(name)
+
+
 def open_map(name):
+    view = _recording_view(name)
+    if view is not None:
+        return view
     h = k32.OpenFileMappingW(4, False, name)
     if not h:
         return None
@@ -47,16 +69,15 @@ def log(msg):
 def V(x, y, z): return unreal.Vector(x, y, z)
 
 
-def sky_to_ue_pos(p): return V(p[1] * U, p[0] * U, p[2] * U)
+def sky_to_ue_pos(p):
+    x, y, z = BL.sky_to_ue_xyz(p)
+    return V(x, y, z)
 
 
 def ue_rotation(R):
     """Skyrim row-major rotation R -> UE rotator for a mesh imported through Blender/FBX: A = C * R * diag(1,-1,1)."""
-    RF = [R[0], -R[1], R[2], R[3], -R[4], R[5], R[6], -R[7], R[8]]
-    row = lambda r: (1, 0, 2)[r]                                   # C swaps rows 0 and 1
-    at = lambda r, c: RF[row(r) * 3 + c]
-    xa = V(at(0, 0), at(1, 0), at(2, 0)); za = V(at(0, 2), at(1, 2), at(2, 2))
-    return unreal.MathLibrary.make_rot_from_xz(xa, za)
+    xa, za = BL.rotation_axes(R)
+    return unreal.MathLibrary.make_rot_from_xz(V(*xa), V(*za))
 
 
 class Live:
@@ -254,18 +275,11 @@ class Live:
     # visible cloud shapes instead of one flat grey sheet
     # Cloud values are on m_SimpleVolumetricCloud's own scale: coverage is a bias (engine default -0.2 = fair-weather cumulus,
     # 0.15-0.2 = broken rain clouds, 0.45 = one flat overcast sheet), density defaults to 0.008 (1.0 renders nothing).
-    WEATHER = {"clear": (1.0, 0.003, -0.25, 0.008, 0.0, 0.0, 0.0), "cloud": (0.75, 0.005, 0.0, 0.010, 0.0, 0.0, 0.0),
-               "overcast": (0.45, 0.008, 0.3, 0.012, 0.0, 0.0, 0.0), "fog": (0.4, 0.04, 0.2, 0.012, 0.0, 0.0, 0.0),
-               "rain": (0.3, 0.02, 0.18, 0.013, 0.0, 1.0, 0.0), "storm": (0.15, 0.03, 0.3, 0.018, 0.5, 1.0, 0.0),
-               "snow": (0.4, 0.015, 0.25, 0.012, 0.2, 0.0, 1.0)}
+    WEATHER = BL.WEATHER
 
     @staticmethod
     def weather_family(w):
-        w = w.lower()
-        for k, keys in (("storm", ("storm", "blizzard")), ("rain", ("rain",)), ("snow", ("snow",)), ("fog", ("fog", "mist")),
-                        ("overcast", ("overcast",)), ("cloud", ("cloud",))):
-            if any(s in w for s in keys): return k
-        return "clear"
+        return BL.weather_family(w)
 
     def weather_setup(self):
         """Dynamic cloud material, weather parameter collection and the rain curtains (created on first use)."""
@@ -351,17 +365,7 @@ class Live:
 
     def streamed_weather(self, v):
         """Packet v2: Skyrim's own weather classification (blended over its transition), sun position/colour and fog."""
-        rain, snow, cloudy, pleasant = v[37], v[38], v[39], v[40]
-        storm = max(0.0, rain - 0.5) * 2.0 if "storm" in v[27].split(b"\0")[0].decode("latin1").lower() else 0.0
-        clear = max(0.0, 1.0 - max(rain, snow, cloudy))
-        # the volumetric clouds already shadow the sun; dimming it hard as well leaves them unlit = one flat grey sheet
-        mul = 1.0 * clear + 0.6 * cloudy * (1 - rain) + 0.3 * rain + 0.4 * snow * (1 - rain)
-        mul = max(0.1, min(1.0, mul - 0.15 * storm))
-        fog_far = v[62]
-        fog = 0.003 if fog_far <= 0 else max(0.002, min(0.05, 0.001 + 500.0 / fog_far))
-        cov = min(0.3, -0.25 + 0.25 * cloudy + 0.43 * rain + 0.45 * snow + 0.12 * storm)   # see WEATHER for the scale
-        dens = 0.008 + 0.002 * cloudy + 0.005 * rain + 0.004 * snow + 0.005 * storm
-        return mul, fog, cov, dens, storm, rain, snow
+        return BL.streamed_weather(v)
 
     def update_sky(self, hour, weather, cam=None, v=None):
         if not hasattr(self, "wx"):
@@ -370,16 +374,9 @@ class Live:
             self.city_world(v[29].split(b"\0")[0].decode("latin1"))
         if getattr(self, "_interior", False):
             weather = "clear"; v = None
-        rise, sett = 5.5, 20.5
-        t = (hour - rise) / (sett - rise)
-        day = 0 < t < 1
-        elev = 70.0 * math.sin(math.pi * t) if day else -25.0
-        yaw = (t - 0.5) * 2 * 90.0 if day else 0.0
+        elev, yaw = BL.hour_sun_angles(hour)
         if v is not None and any(v[43:46]):
-            d = [v[43] - v[10], v[44] - v[11], v[45] - v[12]]           # Skyrim's sun disc relative to the camera
-            n = math.sqrt(sum(c * c for c in d)) or 1.0
-            elev = math.degrees(math.asin(max(-1.0, min(1.0, d[2] / n))))
-            yaw = math.degrees(math.atan2(-d[0], -d[1]))                # UE light points from the sun: X<->Y swapped, negated
+            elev, yaw = BL.sun_angles((v[10], v[11], v[12]), (v[43], v[44], v[45]))
         fam = self.weather_family(weather)
         mul, fog, cov, dens, storm, rain, snow = self.WEATHER[fam] if v is None else self.streamed_weather(v)
         if v is not None:
@@ -402,11 +399,9 @@ class Live:
                     except Exception:
                         pass
         # wetness builds up over ~1 min of rain and dries over ~4 min; snow cover accumulates over ~2 min
-        now = time.time(); dt = min(1.0, now - self.wx["t"]); self.wx["t"] = now
+        now = time.time()
         wx = self.wx
-        wx["wet"] = min(1.0, wx["wet"] + dt / 60.0) if rain > 0 else max(0.0, wx["wet"] - dt / 240.0)
-        wx["snow"] = min(1.0, wx["snow"] + dt / 120.0) if snow > 0 else max(0.0, wx["snow"] - dt / 300.0)
-        wx["rain"] += (rain - wx["rain"]) * min(1.0, dt / 3.0)
+        BL.step_weather_accum(wx, rain, snow, now)
         if cam is not None and wx["rain"] > 0.02:
             if self.rain_field:                                          # whole box periods only: the material wrap is unchanged
                 p = V(round(cam.x / RAIN_BOX) * RAIN_BOX, round(cam.y / RAIN_BOX) * RAIN_BOX, round(cam.z / RAIN_HEIGHT) * RAIN_HEIGHT)
@@ -437,11 +432,9 @@ class Live:
         if self.night_mid:
             # stars once the sun is ~8 degrees down, only through a clear sky; Skyrim draws auroras in its northern
             # clear-night weathers (SkyrimClearSN_*, '*Aurora*')
-            w = weather.lower().replace("_", "")
-            clear = max(0.0, min(1.0, -cov / 0.25)) * (1.0 - min(1.0, rain + snow))
-            night = max(0.0, min(1.0, (2.0 - elev) / 10.0)) * clear
+            night, aurora = BL.night_aurora(weather, cov, rain, snow, elev)
             self.night_mid.set_scalar_parameter_value("Night", night)
-            self.night_mid.set_scalar_parameter_value("Aurora", 1.0 if "aurora" in w or "clearsn" in w else 0.0)
+            self.night_mid.set_scalar_parameter_value("Aurora", aurora)
         self.set_weather_param("Wetness", wx["wet"]); self.set_weather_param("Snow", wx["snow"]); self.set_weather_param("Rain", wx["rain"])
         if fam != wx["fam"]:
             wx["fam"] = fam
@@ -457,7 +450,7 @@ class Live:
             # auto-exposure would lift a rainy day to sunny brightness: keep bad weather darker (EV bias -0.3 clear .. -0.5
             # storm); clear days at +0.3 blew out pale ground and sky
             s = self.pp.get_editor_property("settings")
-            s.set_editor_property("auto_exposure_bias", -0.3 - 0.25 * (1.0 - mul))
+            s.set_editor_property("auto_exposure_bias", BL.exposure_bias(mul))
             self.pp.set_editor_property("settings", s)
         atmosphere.look(self, elev, hour, mul, fog, rain, snow, storm, weather, getattr(self, "_interior", False))
 
@@ -465,18 +458,16 @@ class Live:
     @staticmethod
     def asset_name(model):
         # requests.txt/ready.txt are whitespace-separated: 'clutter/dining set/x.nif' -> clutter_dining_set_x
-        return model[:-4].replace("/", "_").replace(" ", "_") if model.endswith(".nif") else model
+        return BL.asset_name(model)
 
     @staticmethod
     def spaced_ok(nif):
         """False for a nif path with a space until the converter names its outputs the same way (it creates
         area2/spaced_names_ok.txt); a request before that would land in failed.txt for good."""
-        if " " not in nif:
-            return True
-        t = time.time()
-        if t - Live._sp_t > 30.0:
-            Live._sp_t, Live._sp_ok = t, os.path.exists(os.path.join(AREA, "spaced_names_ok.txt"))
-        return Live._sp_ok
+        ok, Live._sp_t, Live._sp_ok = BL.spaced_ok(
+            nif, time.time(), Live._sp_t, Live._sp_ok,
+            lambda: os.path.exists(os.path.join(AREA, "spaced_names_ok.txt")))
+        return ok
     _sp_t, _sp_ok = 0.0, False
 
     def mesh(self, name):
@@ -544,9 +535,9 @@ class Live:
             self.world = open_map("Local\\SkyrimUnrealBridge_world_v1")
             if self.world is None: return None
         for _ in range(4):
-            hdr = struct.unpack(HDR_FMT, ctypes.string_at(self.world, HDR))
+            hdr = struct.unpack(HDR_FMT, BL.mem_read(self.world, 0, HDR))
             if hdr[0] != 0x444C5257 or hdr[2] & 1: continue
-            data = ctypes.string_at(self.world, WORLD_SIZE)
+            data = BL.mem_read(self.world, 0, WORLD_SIZE)
             hdr2 = struct.unpack(HDR_FMT, data[:HDR])
             if hdr2[2] == hdr[2]: return data, hdr2
         return None
@@ -562,7 +553,7 @@ class Live:
         for i in range(nref):
             r = struct.unpack_from(REF_FMT, data, REFS_OFF + i * REF)
             rid, mi, pos, rot, scale = r[0], r[1], r[2:5], r[5:14], r[14]
-            occupied.add((round(pos[0] / 16), round(pos[1] / 16), round(pos[2] / 16)))
+            occupied.add(BL.cell_key(pos))
             if rid in getattr(self, "distant_built", ()):                 # already drawn by the distant layer (same form id);
                 continue                                                  # not "seen", so an earlier copy gets removed below
             seen.add(rid)
@@ -589,7 +580,7 @@ class Live:
             p = os.path.join(AREA, "large_preview.json")
             self.preview_todo = json.load(open(p)) if os.path.exists(p) else []
         # drop preview pieces that coincide with a streamed object (same spot, different form id: duplicates z-fight)
-        def taken(p): return (round(p[0] / 16), round(p[1] / 16), round(p[2] / 16)) in occupied
+        def taken(p): return BL.cell_key(p) in occupied
         self.preview_todo = [it for it in self.preview_todo if it["id"] not in seen and not taken(it["pos"])]
         if not getattr(self, "_preview_pos", None):
             self._preview_pos = {it["id"]: it["pos"] for it in json.load(open(os.path.join(AREA, "large_preview.json")))} \
@@ -649,8 +640,7 @@ class Live:
                 twins = {}
                 for d in self.actors.values():
                     twins.setdefault(d["model"], []).append(d)
-            if any(self.near(d["pos"], pos, 3.0) and all(abs(x - y) < 0.01 for x, y in zip(d["rot"], rot))
-                   for d in twins.get(model, ())):
+            if BL.exact_twin(pos, rot, ((d["pos"], d["rot"]) for d in twins.get(model, ()))):
                 continue                                                  # exact twin in the game data: one copy, no z-fighting
             a = self.spawn(unreal.StaticMeshActor, sky_to_ue_pos(pos), ue_rotation(rot))
             a.static_mesh_component.set_static_mesh(m)
@@ -665,8 +655,7 @@ class Live:
                     cities = {}
                     for c in city:
                         if c in meta: cities.setdefault(meta[c][0], set()).add(c)
-                hits = {c for c in cities.get(model, ()) if self.near(meta[c][1], pos)}
-                if rid in city: hits.add(rid)
+                hits = BL.city_ids_replaced_by_stream(model, pos, rid, cities, meta, city)
                 for cid in hits:                                          # the stream took over this city reference
                     city.pop(cid).destroy_actor()
                     if cid in meta: cities.get(meta[cid][0], set()).discard(cid)
@@ -688,12 +677,10 @@ class Live:
             budget -= 1
 
     # ------------------------------------------------------------------ city completion
-    CITY_WORLDS = {"Whiterun": "whiterunworld", "Solitude": "solitudeworld", "Windhelm": "windhelmworld",
-                   "Markarth": "markarthworld", "Riften": "riftenworld"}
-    LOOSE_ITEMS = {"ALCH", "BOOK", "INGR", "MISC", "WEAP", "ARMO", "KEYM", "SLGM", "AMMO", "SCRL"}
+    CITY_WORLDS = BL.CITY_WORLDS
+    LOOSE_ITEMS = BL.LOOSE_ITEMS
     # furniture whose nif is named "...marker" but is the real mesh (the plugin drops every "marker" model)
-    REAL_MARKERS = ("forge", "tanningrack", "smelter", "grindstone", "anvil", "workbench", "enchant", "alchemy",
-                    "cookingpot", "cookingspit")
+    REAL_MARKERS = BL.REAL_MARKERS
 
     def city_world(self, ws):
         """Entering a city worldspace loads area2/world_<edid>.json (tools/distant_world.py --world <edid>): every placed
@@ -763,31 +750,16 @@ class Live:
         if time.time() - getattr(self, "_int_t", 0) < 2.0:
             return getattr(self, "_int_key", "")
         self._int_t = time.time()
-        votes = {}
-        for rid in getattr(self, "seen_ids", ()):
-            e = self.interior_of.get(rid)
-            if e: votes[e] = votes.get(e, 0) + 1
-        best = max(votes, key=votes.get) if votes else None
-        if not (best and votes[best] >= 5):
-            dv = {}
-            for rid in getattr(self, "seen_ids", ()):
-                e = self.dungeon_of.get(rid)
-                if e: dv[e] = dv.get(e, 0) + 1
-            best = max(dv, key=dv.get) if dv else None
-            if best and dv[best] >= min(5, len(self.dungeon_cells[best]["probe"])):
-                self.load_dungeon(best)
-                votes[best] = 5
-        self._int_key = "int:" + best if best and votes.get(best, 0) >= 5 else ""
+        key, load = BL.pick_interior(getattr(self, "seen_ids", ()), self.interior_of, self.dungeon_of,
+                                     lambda edid: len(self.dungeon_cells[edid]["probe"]))
+        if load:
+            self.load_dungeon(load)
+        self._int_key = key
         return self._int_key
 
     @classmethod
     def city_keep(cls, it):
-        m = it["nif"]
-        if it["disabled"] or it["parent"] or it["type"] in cls.LOOSE_ITEMS or " " in it["model"]:
-            return False                                                  # enable-parented: quest state, trust the stream
-        if m.startswith(("effects/", "fx")) or "/fx" in m:
-            return False
-        return "marker" not in m or any(k in m for k in cls.REAL_MARKERS)
+        return BL.city_keep(it)                                          # enable-parented: quest state, trust the stream
 
     def prefetch_cities(self):
         """Queue every model of the dumped interiors and the other cities that was never converted, so arriving there does
@@ -849,7 +821,7 @@ class Live:
 
     @staticmethod
     def near(p, q, d=300.0):
-        return abs(p[0] - q[0]) + abs(p[1] - q[1]) + abs(p[2] - q[2]) < d
+        return BL.near(p, q, d)
 
     def city_some(self, budget):
         todo, waiting = getattr(self, "city_todo", []), []
@@ -860,8 +832,10 @@ class Live:
         while budget > 0 and todo:
             it = todo.pop()
             rid = it["id"]
-            if rid in self.actors or rid in self.city or rid in self.preview or rid in getattr(self, "distant_built", ()):
-                continue
+            blocked = set(self.actors)
+            blocked.update(self.city)
+            blocked.update(self.preview)
+            blocked.update(getattr(self, "distant_built", ()))
             meta = self.__dict__.setdefault("city_meta", {})
             if streamed is None:
                 streamed, placed = {}, {}
@@ -869,10 +843,8 @@ class Live:
                     streamed.setdefault(d["model"], []).append(d["pos"])
                 for c in self.city:
                     if c in meta: placed.setdefault(meta[c][0], []).append(meta[c][1])
-            if any(self.near(p, it["pos"]) for p in streamed.get(it["nif"], ())):
-                continue                                                  # a mod moved/replaced it: the stream has its copy
-            if any(self.near(p, it["pos"], 3.0) for p in placed.get(it["nif"], ())):
-                continue                                                  # exact twin in the game data
+            if BL.city_ref_covered(it, streamed, placed, blocked):
+                continue                                                  # stream, twin, preview or distant layer already drew it
             m = self.mesh(it["model"])
             if m is None:
                 if self.mesh_cache.get(it["model"]) is not False:          # not converted yet: ask, retry later
@@ -1087,12 +1059,13 @@ class Live:
             if self.pkt is None:
                 self.pkt = open_map("Local\\SkyrimUnrealBridge_v1")
             if self.pkt and "nocam" not in flags:
-                v = struct.unpack(PKT_FMT, ctypes.string_at(self.pkt, PKT_SIZE))
+                v = BL.read_camera_tuple(self.pkt)
                 if v[0] == 0x42554B53 and v[3] > 0:
                     camp, rot = v[10:13], v[13:22]
                     self.cam_sky = camp
                     self.ws_name = v[29].split(b"\0")[0].decode("latin1")
-                    fwd = V(rot[4], rot[1], rot[7]); up = V(rot[5], rot[2], rot[8])     # col1 / col2, X<->Y swapped
+                    fwd_t, up_t = BL.camera_look_axes(rot)             # col1 / col2, X<->Y swapped
+                    fwd, up = V(*fwd_t), V(*up_t)
                     cam = sky_to_ue_pos(camp)
                     self.ues.set_level_viewport_camera_info(cam, unreal.MathLibrary.make_rot_from_xz(fwd, up))
                     weather = v[27].split(b"\0")[0].decode("latin1")

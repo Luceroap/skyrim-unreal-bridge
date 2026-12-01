@@ -4,19 +4,24 @@
 - Draws a Skyrim-style HUD above Unreal (compass, health/magicka/stamina, crosshair) from the plugin's packet (version 2),
   plus the activation prompt ("E Talk / Aela the Huntress") from packet version 3.
 Exits when Skyrim or the editor closes."""
-import ctypes, ctypes.wintypes as wt, math, struct, sys, time
+import ctypes, ctypes.wintypes as wt, os, sys, time
 from PIL import Image, ImageDraw, ImageFont
 
 sys.path.insert(0, r"C:\Users\Aidan\SkyrimUnrealBridge")
+_tools = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tools")
+if _tools not in sys.path:
+    sys.path.insert(0, _tools)
+import bridge_logic as BL
 from start_bridge import find_window, running
 
 user32, kernel32, gdi32 = ctypes.windll.user32, ctypes.windll.kernel32, ctypes.windll.gdi32
-PKT_FMT = "<4I21f2I64s64s64sI11fI21f"
-PKT_SIZE = struct.calcsize(PKT_FMT)
-PKT_FMT_V3 = PKT_FMT + "64s"                                             # + crosshair "<verb>\t<name>"
-PKT_SIZE_V3 = struct.calcsize(PKT_FMT_V3)
+PKT_FMT = BL.PKT_FMT
+PKT_SIZE = BL.PKT_SIZE
+PKT_FMT_V3 = BL.PKT_FMT_V3                                           # + crosshair "<verb>\t<name>"
+PKT_SIZE_V3 = BL.PKT_SIZE_V3
 ACTIVATE_KEY = "E"
-UI_SHOW_SKYRIM, UI_COMBAT, UI_SNEAK, UI_WEAPON, UI_IN_WORLD = 1, 8, 16, 32, 64
+UI_SHOW_SKYRIM, UI_COMBAT, UI_SNEAK, UI_WEAPON, UI_IN_WORLD = (
+    BL.UI_SHOW_SKYRIM, BL.UI_COMBAT, BL.UI_SNEAKING, BL.UI_WEAPON, BL.UI_IN_WORLD)
 
 kernel32.OpenFileMappingW.restype = ctypes.c_void_p
 kernel32.MapViewOfFile.restype = ctypes.c_void_p
@@ -47,15 +52,20 @@ class Packet:
 
     def read(self):
         if not self.p:
-            h = kernel32.OpenFileMappingW(4, False, "Local\\SkyrimUnrealBridge_v1")
-            if not h:
-                return None
-            self.p = kernel32.MapViewOfFile(h, 4, 0, 0, 0)
+            try:
+                import bridge_fake
+                view = bridge_fake.view_for("Local\\SkyrimUnrealBridge_v1")
+            except ImportError:
+                view = None
+            if view is not None:
+                self.p = view
+            else:
+                h = kernel32.OpenFileMappingW(4, False, "Local\\SkyrimUnrealBridge_v1")
+                if not h:
+                    return None
+                self.p = kernel32.MapViewOfFile(h, 4, 0, 0, 0)
         for _ in range(4):
-            raw = ctypes.string_at(self.p, PKT_SIZE)
-            v = struct.unpack(PKT_FMT, raw)
-            if v[1] >= 3:
-                v = struct.unpack(PKT_FMT_V3, ctypes.string_at(self.p, PKT_SIZE_V3))
+            v = BL.read_camera_any(self.p)
             if v[2] % 2 == 0:
                 return v
             time.sleep(0.001)
@@ -182,7 +192,7 @@ class Hud:
     def draw_bars(self, v, flags):
         hp, mp, sp = (v[0], v[1]), (v[2], v[3]), (v[4], v[5])
         frac = [max(0.0, min(1.0, c / m)) if m > 0 else 1.0 for c, m in (hp, mp, sp)]
-        busy = (flags & (UI_COMBAT | UI_WEAPON)) or min(frac) < 0.999
+        busy = BL.bars_busy(v, flags)
         now = time.time()
         if busy: self.bars_t = now
         target = 1.0 if now - self.bars_t < 3.0 else 0.0                  # hide a few seconds after everything is full
@@ -245,12 +255,12 @@ class Hud:
             for sp in (self.compass, self.bars, self.cross, self.prompt): sp.show(False)
             return
         rot = v[13:22]
-        heading = math.degrees(math.atan2(rot[1], rot[4])) % 360          # camera forward = column 1; X east, Y north
+        heading = BL.compass_heading(rot)                                 # camera forward = column 1; X east, Y north
         flags = v[30]
         self.draw_compass(heading); self.compass.show(True)
         self.bars.show(self.draw_bars(v[31:37], flags))
         self.cross.show(True)
-        text = v[64].split(b"\0", 1)[0].decode("utf-8", "replace") if len(v) > 64 else ""
+        text = BL.crosshair_text(v[64]) if len(v) > 64 else ""
         self.prompt.show(self.draw_prompt(text))
 
 
@@ -279,8 +289,7 @@ def main():
         v = pkt.read()
         if v is None or not sky or not ue:
             time.sleep(0.2); continue
-        flags = v[30] if v[1] >= 2 else (UI_IN_WORLD if v[3] else UI_SHOW_SKYRIM)
-        in_world = (flags & UI_IN_WORLD) and not (flags & UI_SHOW_SKYRIM) and v[3] > 0
+        in_world = BL.remaster_in_world(v[1], v[3], v[30] if v[1] >= 2 else 0)
         visible = bool(in_world and user32.GetForegroundWindow() == sky)
         if visible != shown:
             shown = visible
